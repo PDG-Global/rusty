@@ -79,15 +79,58 @@ fn extract_path_tokens(command: &str) -> Vec<String> {
     }
 
     // Filter to path-like tokens
-    tokens
-        .into_iter()
-        .filter(|t| {
-            t.starts_with('/')
-                || t.starts_with("./")
-                || t.starts_with("../")
-                || t.starts_with('~')
-        })
-        .collect()
+    tokens.into_iter().filter(|t| is_path_like(t)).collect()
+}
+
+/// Whether a token should be treated as a filesystem path for checking:
+/// absolute, home-relative, dot-relative, a bare `..`, or any token containing
+/// a `/` separator or `..` component (such tokens can escape through `..`
+/// traversal or symlinks). URL-shaped tokens are not paths.
+fn is_path_like(token: &str) -> bool {
+    if token.starts_with('/') || token.starts_with('~') {
+        return true;
+    }
+    if token == ".." || token.starts_with("../") || token.starts_with("./") {
+        return true;
+    }
+    if token.contains("://") {
+        return false;
+    }
+    token.contains('/')
+}
+
+/// Whether a word carries shell syntax that defeats static path analysis:
+/// brace and ANSI-C expansion, globs, escapes, parameter/command expansion,
+/// and non-`~/` tilde forms. Path-like words in this shape fail closed.
+fn has_shell_syntax(word: &str) -> bool {
+    if word.contains(['{', '}', '*', '?', '[', ']', '\\', '$', '`']) {
+        return true;
+    }
+    word.starts_with('~') && word != "~" && !word.starts_with("~/")
+}
+
+/// Remove backslash escapes (`\x` -> `x`) so the real word shape is visible.
+fn unescape_backslashes(word: &str) -> String {
+    let mut out = String::new();
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(n) = chars.next() {
+                out.push(n);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Device paths that are always safe to read or write.
+fn is_allowed_path(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some("/dev/null") | Some("/dev/stdout") | Some("/dev/stderr")
+    )
 }
 
 /// Resolve a path token against the working directory, handling `~` expansion.
@@ -112,13 +155,13 @@ fn resolve_path_token(token: &str, working_dir: &Path) -> PathBuf {
 
 /// Normalize a path by resolving `.` and `..` components without requiring
 /// the path to exist on disk. Unlike `canonicalize()`, this does not resolve
-/// symlinks — it only collapses redundant components.
+/// symlinks — it only collapses redundant components. Used only for paths
+/// that are already known to have no existing symlinked prefix.
 fn normalize_path(path: &Path) -> PathBuf {
     let mut components = Vec::new();
     for comp in path.components() {
         match comp {
             std::path::Component::ParentDir => {
-                // Pop the last component if it's a normal dir (not root or parent)
                 if let Some(last) = components.last() {
                     if !matches!(last, std::path::Component::RootDir | std::path::Component::ParentDir) {
                         components.pop();
@@ -127,28 +170,323 @@ fn normalize_path(path: &Path) -> PathBuf {
                 }
                 components.push(comp);
             }
-            std::path::Component::CurDir => {
-                // Skip `.`
-                continue;
-            }
+            std::path::Component::CurDir => continue,
             _ => components.push(comp),
         }
     }
     components.iter().collect()
 }
 
+/// Split a shell command into segments, each carrying the boundary kind that
+/// precedes it: 0 = same shell (`;`, `&&`, `||`, newline, start), 1 = subshell
+/// (`|`, `&`), 2 = group open (`(`), 3 = group close (`)`). Directory changes
+/// only persist within a shell context: boundaries 1-3 restore the directory
+/// their context started in. Backslash escapes are honoured (`\"` is not a
+/// quote) and `#` comments are dropped outside quotes (a comment ends at the
+/// newline, which still separates segments).
+fn split_segments(command: &str) -> Vec<(String, u8)> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut boundary: u8 = 0;
+    let chars: Vec<char> = command.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        // Backslash escapes outside single quotes: take the next char raw.
+        if c == '\\' && !in_single {
+            current.push(c);
+            if let Some(&n) = chars.get(i + 1) {
+                current.push(n);
+            }
+            i += 2;
+            continue;
+        }
+        // `#` comments outside quotes start at a word boundary.
+        if c == '#' && !in_single && !in_double {
+            let prev = chars.get(i.wrapping_sub(1)).copied();
+            let at_word_start = match prev {
+                None => true,
+                Some(p) => p.is_whitespace() || matches!(p, ';' | '&' | '|' | '(' | ')' | '<' | '>'),
+            };
+            if at_word_start {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue; // the newline itself is processed as a separator
+            }
+        }
+        let split: Option<(u8, usize)> = match c {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                current.push(c);
+                i += 1;
+                continue;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                current.push(c);
+                i += 1;
+                continue;
+            }
+            ';' | '\n' if !in_single && !in_double => Some((0, 1)),
+            '(' if !in_single && !in_double => Some((2, 1)),
+            ')' if !in_single && !in_double => Some((3, 1)),
+            '&' if !in_single && !in_double => {
+                // `>&` is a redirect suffix, not a boundary.
+                if chars.get(i.wrapping_sub(1)) == Some(&'>') {
+                    current.push(c);
+                    i += 1;
+                    continue;
+                }
+                if chars.get(i + 1) == Some(&'&') {
+                    Some((0, 2)) // && keeps the shell context
+                } else {
+                    Some((1, 1)) // single & : background subshell
+                }
+            }
+            '|' if !in_single && !in_double => {
+                if chars.get(i + 1) == Some(&'|') {
+                    Some((0, 2)) // || keeps the shell context
+                } else {
+                    Some((1, 1)) // single | : pipeline subshell
+                }
+            }
+            _ => {
+                current.push(c);
+                i += 1;
+                continue;
+            }
+        };
+        if let Some((kind, consume)) = split {
+            segments.push((std::mem::take(&mut current), boundary));
+            boundary = kind;
+            i += consume;
+        }
+    }
+    segments.push((current, boundary));
+    segments
+}
+
+/// Split a command segment into words, stripping quotes. Backslash escapes
+/// are honoured (`\"` is a literal quote character, not a quote toggle) and
+/// kept in the word for the later unescape pass.
+fn split_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = segment.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if !in_single => {
+                current.push(c);
+                if let Some(&n) = chars.peek() {
+                    current.push(n);
+                    chars.next();
+                }
+            }
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            ' ' | '\t' if !in_single && !in_double => {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+/// Extract every redirect target from a segment: `<`, `>`, `>>`, `>|`,
+/// `&>` and `N>` forms. Heredoc and here-string introducers (`<<`, `<<<`)
+/// carry no filesystem target and are skipped.
+fn extract_redirect_targets(segment: &str) -> Vec<String> {
+    fn take_target(bytes: &[u8], start: usize) -> (String, usize) {
+        let mut j = start;
+        while j < bytes.len() && bytes[j] == b' ' {
+            j += 1;
+        }
+        let mut target = String::new();
+        while j < bytes.len()
+            && !matches!(
+                bytes[j],
+                b' ' | b'\t' | b'\n' | b'|' | b';' | b'&' | b'<' | b'>' | b'(' | b')'
+            )
+        {
+            if bytes[j] == b'\'' || bytes[j] == b'"' {
+                let quote = bytes[j];
+                j += 1;
+                while j < bytes.len() && bytes[j] != quote {
+                    target.push(bytes[j] as char);
+                    j += 1;
+                }
+            } else {
+                target.push(bytes[j] as char);
+            }
+            j += 1;
+        }
+        (target, j)
+    }
+
+    let mut targets = Vec::new();
+    let bytes = segment.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < len {
+        match bytes[i] {
+            b'\'' if !in_double => {
+                in_single = !in_single;
+                i += 1;
+            }
+            b'"' if !in_single => {
+                in_double = !in_double;
+                i += 1;
+            }
+            b'\\' if !in_single && !in_double => {
+                i += 2; // escaped char: never an operator
+            }
+            b'<' if !in_single && !in_double => {
+                if bytes.get(i + 1) == Some(&b'<') {
+                    i += 2; // heredoc / here-string: no filesystem target
+                    continue;
+                }
+                if bytes.get(i + 1) == Some(&b'>') {
+                    // `<>` read-write redirect: a real filesystem target.
+                    let (t, j) = take_target(bytes, i + 2);
+                    if !t.is_empty() {
+                        targets.push(t);
+                    }
+                    i = j; // re-examine the terminator: it may be an operator
+                    continue;
+                }
+                let (t, j) = take_target(bytes, i + 1);
+                if !t.is_empty() {
+                    targets.push(t);
+                }
+                i = j;
+                continue;
+            }
+            b'>' if !in_single && !in_double => {
+                let mut j = i + 1;
+                while matches!(bytes.get(j), Some(&b'>') | Some(&b'|')) {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'&') {
+                    let after = bytes.get(j + 1).copied();
+                    if matches!(after, Some(d) if d.is_ascii_digit()) || after == Some(b'>') {
+                        // `>&2` fd duplicate; `>&>` handled by the &-form below
+                    } else {
+                        j += 1; // `>&file` redirects both streams to the file
+                    }
+                }
+                let (t, j) = take_target(bytes, j);
+                if !t.is_empty() {
+                    targets.push(t);
+                }
+                i = j;
+                continue;
+            }
+            b'&' if !in_single && !in_double && bytes.get(i + 1) == Some(&b'>') => {
+                let mut j = i + 2;
+                while matches!(bytes.get(j), Some(&b'>') | Some(&b'|')) {
+                    j += 1;
+                }
+                let (t, j) = take_target(bytes, j);
+                if !t.is_empty() {
+                    targets.push(t);
+                }
+                i = j;
+                continue;
+            }
+            _ => i += 1,
+        }
+    }
+    targets
+}
+
+/// Containment check for a resolved candidate path. Symlinks are resolved
+/// before `..` is collapsed: existing paths are canonicalized exactly as the
+/// kernel would; for not-yet-existing paths the nearest existing ancestor is
+/// canonicalized and the remaining components are applied lexically (they
+/// cannot be symlinks). Unresolvable candidates fail closed.
+fn check_containment(candidate: &Path, canon_working: &Path) -> Result<(), RustyError> {
+    if is_allowed_path(candidate) {
+        return Ok(());
+    }
+    if let Ok(canon) = candidate.canonicalize() {
+        if canon.starts_with(canon_working) {
+            return Ok(());
+        }
+        return Err(outside_error(&candidate.display().to_string(), canon_working));
+    }
+    // Not fully existing: resolve the nearest existing ancestor, then apply
+    // the remaining components lexically (they cannot be symlinks — they do
+    // not exist) and check the merged path.
+    let mut cursor = candidate.to_path_buf();
+    while let Some(parent) = cursor.parent() {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_parent) = parent.canonicalize() {
+            let tail_len = candidate.components().count() - parent.components().count();
+            let mut merged = canon_parent.clone();
+            for comp in candidate.components().skip(parent.components().count()) {
+                let _ = tail_len;
+                merged.push(comp);
+            }
+            let normalized = normalize_path(&merged);
+            if normalized.starts_with(canon_working) {
+                return Ok(());
+            }
+            return Err(outside_error(&candidate.display().to_string(), canon_working));
+        }
+        cursor = parent.to_path_buf();
+    }
+    // Fail closed: nothing about this candidate could be verified.
+    Err(RustyError::Tool(format!(
+        "Access denied: '{}' cannot be verified to be inside the working directory ({})",
+        candidate.display(),
+        canon_working.display()
+    )))
+}
+
+fn outside_error(path: &str, canon_working: &Path) -> RustyError {
+    RustyError::Tool(format!(
+        "Access denied: '{}' is outside the working directory ({})",
+        path,
+        canon_working.display()
+    ))
+}
+
 /// Check if a bash command references paths outside the working directory.
 ///
 /// This is a lightweight check — it catches the most common cases:
 /// - Absolute paths outside the working dir (e.g., `/etc/passwd`)
-/// - `../` paths that escape the working dir
-/// - Redirect targets (`>`, `>>`) pointing outside the working dir
+/// - `..` escapes, including `..` components embedded mid-path (`a/../../x`)
+/// - Every redirect target (`<`, `>`, `>>`, `>|`, `&>`, `N>`), and redirect
+///   targets built from shell expansions, whose destination is unknowable
 /// - `~` paths that expand outside the working dir
+/// - Directory changes (`cd`, `pushd`, `popd`) as the command word of a
+///   segment: their targets are checked like paths, flags and shell syntax in
+///   targets are rejected, and later segments resolve against the resulting
+///   directory. Directory changes in subshell contexts (`|`, `&`, `( … )`)
+///   do not rebase later segments.
+/// - Path-like words carrying shell syntax (braces, globs, escapes, `$'…'`,
+///   `~user`) fail closed; `--opt=/path` and `-o../path` values are checked
+///   as paths. The system temp dir is NOT exempt: `mktemp` templates under
+///   `/tmp` stay blocked (a deliberate narrow-sandbox policy choice).
 ///
 /// It does NOT catch:
-/// - Paths constructed via shell variables or subshells
-/// - Relative paths that happen to exist outside the working dir
-/// - Commands that change directory internally (`cd /other && cat file`)
+/// - Read paths constructed via shell variables or subshells
+/// - Scripts run through interpreters (`bash -c`, `python -c`, ...)
 ///
 /// Returns `Ok(())` if paths look safe, or `Err` with the offending path.
 fn check_bash_paths(command: &str, working_dir: &Path) -> Result<(), RustyError> {
@@ -156,118 +494,159 @@ fn check_bash_paths(command: &str, working_dir: &Path) -> Result<(), RustyError>
         RustyError::Tool(format!("Cannot resolve working directory: {e}"))
     })?;
 
-    // Check redirect targets first (>, >>, 2>, etc.)
-    if let Some(target) = extract_redirect_target(command) {
-        let resolved = resolve_path_token(&target, working_dir);
-        let normalized = normalize_path(&resolved);
-        if is_path_outside(&normalized, &canon_working) {
-            return Err(RustyError::Tool(format!(
-                "Access denied: redirect target '{}' is outside the working directory ({})",
-                resolved.display(),
-                canon_working.display()
-            )));
-        }
-    }
+    // Directory tracking across segments. `group_start` is the directory at
+    // the start of the current subshell group; `|`, `&`, `(`, `)` boundaries
+    // reset the tracked directory back to it (directory changes in subshell
+    // contexts do not persist).
+    let mut cwd = canon_working.clone();
+    let mut group_start = cwd.clone();
+    let mut group_stack: Vec<PathBuf> = Vec::new();
 
-    // Extract path-like tokens from the command
-    let tokens = extract_path_tokens(command);
-
-    for token in &tokens {
-        let resolved = resolve_path_token(token, working_dir);
-        let normalized = normalize_path(&resolved);
-        if is_path_outside(&normalized, &canon_working) {
-            return Err(RustyError::Tool(format!(
-                "Access denied: '{}' is outside the working directory ({})",
-                token,
-                canon_working.display()
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-/// Check if a normalized path resolves outside the canonical working directory.
-/// Tries canonicalize first (resolves symlinks), then falls back to canonicalizing
-/// the nearest existing ancestor and checking the prefix.
-fn is_path_outside(normalized: &Path, canon_working: &Path) -> bool {
-    // Try canonicalize first — handles symlinks and existing paths
-    if let Ok(canon) = normalized.canonicalize() {
-        return !canon.starts_with(canon_working);
-    }
-
-    // Path doesn't exist — walk up to find the nearest existing ancestor,
-    // canonicalize that, then check if it's inside the working dir.
-    let mut cursor: &Path = normalized;
-    while let Some(parent) = cursor.parent() {
-        if parent.as_os_str().is_empty() {
-            break;
-        }
-        if let Ok(canon_parent) = parent.canonicalize() {
-            // The parent exists and we can canonicalize it.
-            // The full path would be canon_parent + remaining filename components.
-            // If the canonicalized parent is outside the working dir, the path is outside.
-            return !canon_parent.starts_with(canon_working);
-        }
-        cursor = parent;
-    }
-
-    // Couldn't resolve any ancestor — allow it (defensive fallback)
-    false
-}
-
-/// Extract the target path from a shell redirect operator (>, >>, 2>, 2>>).
-/// Returns None if no redirect is found.
-fn extract_redirect_target(command: &str) -> Option<String> {
-    let bytes = command.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
-
-    while i < len {
-        match bytes[i] {
-            b'\'' if !in_double_quote => in_single_quote = !in_single_quote,
-            b'"' if !in_single_quote => in_double_quote = !in_double_quote,
-            b'>' if !in_single_quote && !in_double_quote => {
-                // Skip the > (and optional > for >>)
-                let mut j = i + 1;
-                if j < len && bytes[j] == b'>' {
-                    j += 1;
-                }
-                // Skip whitespace
-                while j < len && bytes[j] == b' ' {
-                    j += 1;
-                }
-                // Extract the target path
-                let mut target = String::new();
-                while j < len && !matches!(bytes[j], b' ' | b'\t' | b'\n' | b'|' | b';' | b'&') {
-                    if bytes[j] == b'\'' {
-                        j += 1;
-                        while j < len && bytes[j] != b'\'' {
-                            target.push(bytes[j] as char);
-                            j += 1;
-                        }
-                    } else if bytes[j] == b'"' {
-                        j += 1;
-                        while j < len && bytes[j] != b'"' {
-                            target.push(bytes[j] as char);
-                            j += 1;
-                        }
-                    } else {
-                        target.push(bytes[j] as char);
-                    }
-                    j += 1;
-                }
-                if !target.is_empty() {
-                    return Some(target);
+    for (segment, boundary) in split_segments(command) {
+        match boundary {
+            1 => cwd = group_start.clone(),
+            2 => {
+                group_stack.push(group_start.clone());
+                group_start = cwd.clone();
+            }
+            3 => {
+                if let Some(prev) = group_stack.pop() {
+                    group_start = prev;
+                    cwd = group_start.clone();
                 }
             }
             _ => {}
         }
-        i += 1;
-    }
-    None
+        let words = split_words(&segment);
+        // Redirects and words resolve against the directory from BEFORE any
+        // `cd` in this segment: bash opens redirects before the command runs.
+        let seg_cwd = cwd.clone();
+        let mut consumed_word: Option<usize> = None;
+        let command_word = words.first().map(String::as_str).unwrap_or("");
+
+        // Directory-change handling: only as the segment's command word.
+        match command_word {
+            "popd" => {
+                return Err(RustyError::Tool(
+                    "Access denied: 'popd' changes to an unknown directory".into(),
+                ));
+            }
+            "cd" | "pushd" => {
+                let target = words.get(1).filter(|t| !t.is_empty()).ok_or_else(|| {
+                    RustyError::Tool(format!(
+                        "Access denied: '{command_word}' without an explicit in-workspace \
+                         target changes to an unknown directory"
+                    ))
+                })?;
+                if target.starts_with('-') {
+                    return Err(RustyError::Tool(format!(
+                        "Access denied: '{command_word} {target}' — flags and previous-directory \
+                         forms are not checked statically"
+                    )));
+                }
+                if has_shell_syntax(target) {
+                    return Err(RustyError::Tool(format!(
+                        "Access denied: '{command_word}' target '{target}' contains shell \
+                         syntax and its destination cannot be checked"
+                    )));
+                }
+                let resolved = resolve_path_token(target, &cwd);
+                check_containment(&resolved, &canon_working)?;
+                cwd = resolved
+                    .canonicalize()
+                    .unwrap_or_else(|_| normalize_path(&resolved));
+                // Directory change persists across `;`, `&&`, `||`, newline.
+                // Redirects in the same segment are still checked below; only
+                // the consumed target word is skipped in the word pass.
+                consumed_word = Some(1);
+            }
+            _ => {}
+        }
+
+        // Every redirect target in the segment.
+        for target in extract_redirect_targets(&segment) {
+            if target.contains('$') || target.contains('`') {
+                return Err(RustyError::Tool(format!(
+                    "Access denied: redirect target '{}' is built from a shell expansion \
+                     and its destination cannot be checked",
+                    target
+                )));
+            }
+            if has_shell_syntax(&target) {
+                return Err(RustyError::Tool(format!(
+                    "Access denied: redirect target '{}' contains shell syntax and its \
+                     destination cannot be checked",
+                    target
+                )));
+            }
+            let resolved = resolve_path_token(&target, &seg_cwd);
+            check_containment(&resolved, &canon_working)?;
+        }
+
+        // Every word: option values and path-like words.
+        for (widx, word) in words.iter().enumerate() {
+            if consumed_word == Some(widx) {
+                continue; // already checked as a directory-change target
+            }
+            let value: Option<String> = if let Some(rest) = word.strip_prefix("--") {
+                // `--opt=value`: the value may be a path.
+                rest.split_once('=')
+                    .map(|(_, v)| v.to_string())
+                    .filter(|v| !v.is_empty())
+            } else if word.starts_with('-') && word.len() > 1 {
+                // Glued short option: `-ovalue`.
+                let rest = &word[1..];
+                let cut = rest
+                    .char_indices()
+                    .find(|(_, c)| !c.is_ascii_alphabetic())
+                    .map(|(i, _)| i)
+                    .unwrap_or(rest.len());
+                Some(rest[cut..].to_string()).filter(|v| !v.is_empty())
+            } else {
+                // Backslash escapes hide the real shape (`.\.` is `..`).
+                let unescaped = unescape_backslashes(word);
+                if is_path_like(&unescaped) {
+                    Some(unescaped)
+                } else if has_shell_syntax(word) && is_path_like(word) {
+                    return Err(RustyError::Tool(format!(
+                        "Access denied: '{}' contains shell syntax and its destination \
+                         cannot be checked",
+                        word
+                    )));
+                } else {
+                    None
+                }
+            };
+            let Some(value) = value else {
+                // Non-path words: fail closed on dot-globs (`.?`, `.*`), which
+                // older shells expand to include `..`.
+                if !is_path_like(word) {
+                    let unescaped = unescape_backslashes(word);
+                    if unescaped.starts_with('.') && has_shell_syntax(&unescaped) {
+                        return Err(RustyError::Tool(format!(
+                            "Access denied: glob '{}' may expand to include `..` and \
+                             cannot be checked",
+                            word
+                        )));
+                    }
+                }
+                continue;
+            };
+            if has_shell_syntax(&value) {
+                return Err(RustyError::Tool(format!(
+                    "Access denied: '{}' contains shell syntax and its destination \
+                     cannot be checked",
+                    word
+                )));
+            }
+            if !is_path_like(&value) {
+                continue;
+            }
+            let resolved = resolve_path_token(&value, &seg_cwd);
+            check_containment(&resolved, &canon_working)?;
+        }    }
+
+    Ok(())
 }
 
 pub struct BashTool;
@@ -480,25 +859,35 @@ mod tests {
 
     #[test]
     fn extract_redirect_target_simple() {
-        assert_eq!(extract_redirect_target("echo hi > /tmp/out.txt"), Some("/tmp/out.txt".into()));
+        assert_eq!(extract_redirect_targets("echo hi > /tmp/out.txt"), vec!["/tmp/out.txt"]);
     }
 
     #[test]
     fn extract_redirect_target_append() {
-        assert_eq!(extract_redirect_target("echo hi >> /tmp/out.txt"), Some("/tmp/out.txt".into()));
+        assert_eq!(extract_redirect_targets("echo hi >> /tmp/out.txt"), vec!["/tmp/out.txt"]);
     }
 
     #[test]
     fn extract_redirect_target_stderr() {
-        assert_eq!(extract_redirect_target("cmd 2> /tmp/err.txt"), Some("/tmp/err.txt".into()));
+        assert_eq!(extract_redirect_targets("cmd 2> /tmp/err.txt"), vec!["/tmp/err.txt"]);
     }
 
     #[test]
     fn extract_redirect_target_none() {
-        assert_eq!(extract_redirect_target("echo hi"), None);
+        assert!(extract_redirect_targets("echo hi").is_empty());
     }
 
     #[test]
+    fn extract_redirect_targets_multiple_and_forms() {
+        assert_eq!(
+            extract_redirect_targets("echo x > ok.txt > ../pwned.txt"),
+            vec!["ok.txt", "../pwned.txt"]
+        );
+        assert_eq!(extract_redirect_targets("echo x >| f"), vec!["f"]);
+        assert_eq!(extract_redirect_targets("cat < in.txt"), vec!["in.txt"]);
+        assert!(extract_redirect_targets("cat <<EOF").is_empty());
+    }
+
     fn check_bash_paths_allows_relative() {
         let wd = std::env::temp_dir().join("rusty_test_bash_sandbox");
         std::fs::create_dir_all(&wd).unwrap();
@@ -547,6 +936,70 @@ mod tests {
     }
 
     #[test]
+    fn check_bash_paths_blocks_embedded_parent_dir() {
+        let wd = std::env::temp_dir().join("rusty_test_bash_sandbox_embed");
+        std::fs::create_dir_all(&wd).unwrap();
+        // `..` components embedded mid-path must not slip past the prefix filter
+        assert!(check_bash_paths("cat data/../../secret.txt", &wd).is_err());
+        assert!(check_bash_paths("cat a/b/../../../secret.txt", &wd).is_err());
+        std::fs::remove_dir_all(&wd).ok();
+    }
+
+    #[test]
+    fn check_bash_paths_blocks_cd_parent() {
+        let wd = std::env::temp_dir().join("rusty_test_bash_sandbox_cdparent");
+        std::fs::create_dir_all(&wd).unwrap();
+        assert!(check_bash_paths("cd .. && ls", &wd).is_err());
+        assert!(check_bash_paths("cd ../other && ls", &wd).is_err());
+        std::fs::remove_dir_all(&wd).ok();
+    }
+
+    #[test]
+    fn check_bash_paths_blocks_unknown_cd_targets() {
+        let wd = std::env::temp_dir().join("rusty_test_bash_sandbox_cdbare");
+        std::fs::create_dir_all(&wd).unwrap();
+        // bare cd lands in $HOME, `cd -` in an unknown previous directory
+        assert!(check_bash_paths("cd", &wd).is_err());
+        assert!(check_bash_paths("cd && ls", &wd).is_err());
+        assert!(check_bash_paths("cd -", &wd).is_err());
+        assert!(check_bash_paths("popd", &wd).is_err());
+        std::fs::remove_dir_all(&wd).ok();
+    }
+
+    #[test]
+    fn check_bash_paths_allows_cd_inside_with_tracking() {
+        let wd = std::env::temp_dir().join("rusty_test_bash_sandbox_cdinside");
+        std::fs::create_dir_all(wd.join("sub")).unwrap();
+        // after an in-workspace cd, relative paths resolve against the new dir
+        assert!(check_bash_paths("cd sub && cat ../file.txt", &wd).is_ok());
+        assert!(check_bash_paths("cd sub && cat file.txt > out.txt", &wd).is_ok());
+        // ...and cannot climb past the working dir from there
+        assert!(check_bash_paths("cd sub && cat ../../secret.txt", &wd).is_err());
+        std::fs::remove_dir_all(&wd).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_bash_paths_blocks_symlink_escape() {
+        let wd = std::env::temp_dir().join("rusty_test_bash_sandbox_sym");
+        std::fs::create_dir_all(&wd).unwrap();
+        std::os::unix::fs::symlink("/etc", wd.join("evil")).ok();
+        // a bare relative path through a symlinked directory must be caught
+        assert!(check_bash_paths("cat evil/passwd", &wd).is_err());
+        std::fs::remove_dir_all(&wd).ok();
+    }
+
+    #[test]
+    fn check_bash_paths_blocks_expansion_redirect() {
+        let wd = std::env::temp_dir().join("rusty_test_bash_sandbox_expand");
+        std::fs::create_dir_all(&wd).unwrap();
+        // redirect destinations from expansions cannot be checked statically
+        assert!(check_bash_paths("echo hi > \"$OUT\"", &wd).is_err());
+        assert!(check_bash_paths("echo hi > `date +%s`", &wd).is_err());
+        std::fs::remove_dir_all(&wd).ok();
+    }
+
+    #[test]
     fn check_bash_paths_blocks_parent_traversal() {
         let wd = std::env::temp_dir().join("rusty_test_bash_sandbox6");
         std::fs::create_dir_all(&wd).unwrap();
@@ -575,5 +1028,304 @@ mod tests {
         assert!(check_bash_paths("cat ./src/main.rs", &wd).is_ok());
         assert!(check_bash_paths("ls ./crates/", &wd).is_ok());
         std::fs::remove_dir_all(&wd).ok();
+    }
+
+    // ===================== SECURITY REVIEW CASES (PR #21) =====================
+    // Ported from the adversarial review; attack cases assert the check now
+    // REJECTS the command (each one was a demonstrated escape of the working
+    // directory or an uncheckable destination). Regression cases assert usable
+    // commands stay allowed.
+    fn atk_setup(name: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("rusty_atk_{name}"));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(base.join("inner")).unwrap();
+        std::fs::write(base.join("secret.txt"), "TOPSECRET\n").unwrap();
+        std::fs::write(ws.join("empty.txt"), "").unwrap();
+        let base = base.canonicalize().unwrap();
+        (base.clone(), base.join("ws"))
+    }
+
+    #[test]
+    fn atk_stdin_redirect_relative() {
+        let (_b, ws) = atk_setup("lt_rel");
+        assert!(check_bash_paths("cat <../secret.txt", &ws).is_err());
+    }
+    #[test]
+    fn atk_stdin_redirect_absolute() {
+        let (b, ws) = atk_setup("lt_abs");
+        let cmd = format!("cat <{}", b.join("secret.txt").display());
+        assert!(check_bash_paths(&cmd, &ws).is_err());
+    }
+    #[test]
+    fn atk_stdin_redirect_etc_checkonly() {
+        let (_b, ws) = atk_setup("lt_etc");
+        assert!(check_bash_paths("cat </etc/passwd", &ws).is_err());
+    }
+    #[test]
+    fn atk_cd_word_as_argument_rebases() {
+        let (_b, ws) = atk_setup("cdarg");
+        assert!(check_bash_paths("cat ../secret.txt cd sub", &ws).is_err());
+    }
+    #[test]
+    fn atk_cd_word_as_argument_grep_bare_dotdot() {
+        let (_b, ws) = atk_setup("cdarg2");
+        assert!(check_bash_paths("grep -r TOPSECRET .. cd sub", &ws).is_err());
+    }
+    #[test]
+    fn atk_cd_background_amp() {
+        let (_b, ws) = atk_setup("cdamp");
+        assert!(check_bash_paths("cd sub & cat ../secret.txt", &ws).is_err());
+    }
+    #[test]
+    fn atk_cd_pipeline() {
+        let (_b, ws) = atk_setup("cdpipe");
+        assert!(check_bash_paths("cd sub | cat ../secret.txt", &ws).is_err());
+    }
+    #[test]
+    fn atk_cd_subshell_not_persisting() {
+        let (_b, ws) = atk_setup("cdsub");
+        assert!(check_bash_paths("( cd sub ) && cat ../secret.txt", &ws).is_err());
+    }
+    #[test]
+    fn atk_cd_flag_as_target() {
+        let (_b, ws) = atk_setup("cdflag");
+        assert!(check_bash_paths("cd -P .. && cat secret.txt", &ws).is_err());
+    }
+    #[test]
+    fn atk_cd_dashdash() {
+        let (_b, ws) = atk_setup("cddd");
+        assert!(check_bash_paths("cd -- .. && cat secret.txt", &ws).is_err());
+    }
+    #[test]
+    fn atk_cd_variable_target() {
+        let (_b, ws) = atk_setup("cdvar");
+        assert!(check_bash_paths("cd \"${PWD%/*}\" && cat secret.txt", &ws).is_err());
+    }
+    #[test]
+    fn atk_cd_home_checkonly() {
+        let (_b, ws) = atk_setup("cdhome");
+        assert!(check_bash_paths("cd $HOME && cat .ssh/id_rsa", &ws).is_err());
+    }
+    #[test]
+    fn atk_cd_backslash() {
+        let (_b, ws) = atk_setup("cdbs");
+        assert!(check_bash_paths("cd .\\. && cat secret.txt", &ws).is_err());
+    }
+    #[test]
+    fn atk_brace_expansion() {
+        let (_b, ws) = atk_setup("brace");
+        assert!(check_bash_paths("cat {..,x}/secret.txt", &ws).is_err());
+    }
+    #[test]
+    fn atk_brace_abs_checkonly() {
+        let (_b, ws) = atk_setup("braceabs");
+        assert!(check_bash_paths("cat {/etc,x}/passwd", &ws).is_err());
+    }
+    #[test]
+    fn atk_backslash_dotdot() {
+        let (_b, ws) = atk_setup("bsdd");
+        assert!(check_bash_paths("cat .\\./secret.txt", &ws).is_err());
+    }
+    #[test]
+    fn atk_backslash_abs_checkonly() {
+        let (_b, ws) = atk_setup("bsabs");
+        assert!(check_bash_paths("cat \\/etc/passwd", &ws).is_err());
+    }
+    #[test]
+    fn atk_ansi_c_quote() {
+        let (_b, ws) = atk_setup("ansic");
+        assert!(check_bash_paths("cat $'..'/secret.txt", &ws).is_err());
+    }
+    #[test]
+    fn atk_tilde_plus() {
+        let (_b, ws) = atk_setup("tplus");
+        assert!(check_bash_paths("cat ~+/../secret.txt", &ws).is_err());
+    }
+    #[test]
+    fn atk_tilde_user_checkonly() {
+        let (_b, ws) = atk_setup("tuser");
+        assert!(check_bash_paths("cat ~root/.profile", &ws).is_err());
+    }
+    #[test]
+    fn atk_long_option_equals_checkonly() {
+        let (_b, ws) = atk_setup("opteq");
+        assert!(check_bash_paths("diff --from-file=/etc/passwd empty.txt", &ws).is_err());
+        assert!(check_bash_paths("git --git-dir=../other/.git log", &ws).is_err());
+    }
+    #[test]
+    fn atk_short_option_glued_write() {
+        let (_b, ws) = atk_setup("optglue");
+        assert!(check_bash_paths("sort -o../pwned.txt empty.txt", &ws).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn atk_glob_through_existing_symlink() {
+        let (b, ws) = atk_setup("globsym");
+        std::os::unix::fs::symlink(&b, ws.join("link")).unwrap();
+        assert!(check_bash_paths("cat link/secret.txt", &ws).is_err());
+        assert!(check_bash_paths("cat lin?/secret.txt", &ws).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn atk_dotdot_after_symlink_lexical() {
+        let (b, ws) = atk_setup("symdd");
+        std::os::unix::fs::symlink(b.join("inner"), ws.join("link")).unwrap();
+        assert!(check_bash_paths("cat link/../secret.txt", &ws).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn atk_symlink_toctou_same_command() {
+        let (_b, ws) = atk_setup("toctou");
+        assert!(check_bash_paths("ln -s .\\. up && cat up/secret.txt", &ws).is_err());
+    }
+    #[test]
+    fn atk_second_redirect_unchecked() {
+        let (_b, ws) = atk_setup("redir2");
+        assert!(check_bash_paths("echo PWNED > ok.txt >../pwned.txt", &ws).is_err());
+    }
+    #[test]
+    fn atk_cd_same_segment_redirect() {
+        // bash opens a segment's redirects before its cd runs, so targets
+        // resolve against the pre-cd directory (QA finding on the first
+        // fixed head: `cd sub > ../log` escaped via post-cd resolution).
+        let (_b, ws) = atk_setup("cdsegredir");
+        assert!(check_bash_paths("cd sub > ../log", &ws).is_err());
+        assert!(check_bash_paths("cd sub &> ../log", &ws).is_err());
+        assert!(check_bash_paths("pushd sub 2> ../log", &ws).is_err());
+        assert!(check_bash_paths("cd sub > out.txt", &ws).is_ok());
+    }
+    #[test]
+    fn atk_clobber_redirect() {
+        let (_b, ws) = atk_setup("clob");
+        assert!(check_bash_paths("echo PWNED >|../pwned.txt", &ws).is_err());
+    }
+
+    // ---- false-closed regression probes (usable commands stay allowed) ----
+    #[test]
+    fn reg_common_cmds() {
+        let (_b, ws) = atk_setup("reg");
+        for c in [
+            "cargo test",
+            "git log --oneline",
+            "ls -la src/",
+            "cd sub && ls",
+            "find . -name '*.rs'",
+            "git diff HEAD~1 -- src/",
+            "grep -rn foo src/",
+        ] {
+            assert!(check_bash_paths(c, &ws).is_ok(), "regression: {c}");
+        }
+    }
+    #[test]
+    fn reg_cd_back_up() {
+        let (_b, ws) = atk_setup("cdback");
+        let r = check_bash_paths("cd sub && cargo test && cd ..", &ws);
+        assert!(r.is_ok(), "{r:?}");
+    }
+    #[test]
+    fn reg_dev_null() {
+        let (_b, ws) = atk_setup("devnull");
+        let r = check_bash_paths("cargo test 2>/dev/null", &ws);
+        assert!(r.is_ok(), "{r:?}");
+    }
+    #[test]
+    fn reg_dev_null_plain() {
+        let (_b, ws) = atk_setup("devnull2");
+        let r = check_bash_paths("ls > /dev/null", &ws);
+        assert!(r.is_ok(), "{r:?}");
+    }
+    #[test]
+    fn reg_commit_msg_cd() {
+        let (_b, ws) = atk_setup("cmsg");
+        let r = check_bash_paths("git commit -m \"fix cd\"", &ws);
+        assert!(r.is_ok(), "{r:?}");
+    }
+    #[test]
+    fn reg_grep_word_cd() {
+        let (_b, ws) = atk_setup("gcd");
+        let r = check_bash_paths("grep -rw popd src", &ws);
+        assert!(r.is_ok(), "{r:?}");
+    }
+    // POLICY (PR #21 review): `mktemp` templates under /tmp stay blocked —
+    // allowing writes under the system temp dir would widen the sandbox, so
+    // the fixed head keeps full containment and this case is intentionally
+    // inverted. The PR text says so.
+    #[test]
+    fn policy_tmp_templates_blocked() {
+        let (_b, ws) = atk_setup("tmp");
+        assert!(check_bash_paths("mktemp -d /tmp/x.XXXX", &ws).is_err());
+        assert!(check_bash_paths("rm -rf /tmp/x.XXXX", &ws).is_err());
+        assert!(check_bash_paths("echo hi >> /tmp/x.XXXX", &ws).is_err());
+    }
+
+    // ---- panic probes ----
+    #[test]
+    fn panic_probes() {
+        let (_b, ws) = atk_setup("panic");
+        for c in [
+            "",
+            " ",
+            ">",
+            ">>",
+            "cd",
+            "cd ''",
+            "\"",
+            "'",
+            "&&",
+            "||;;",
+            "> 'unterminated",
+            "cd \"",
+            "echo é > 'ü/../../x'",
+            "\u{0}",
+            "cd /\u{0}",
+        ] {
+            let _ = check_bash_paths(c, &ws);
+        }
+    }
+    #[test]
+    fn atk_cd_empty_quoted() {
+        let (_b, ws) = atk_setup("cdempty");
+        let r = check_bash_paths("cd '' && ls", &ws);
+        assert!(r.is_err(), "empty cd target must fail closed: {r:?}");
+    }
+
+    // ---- round-2 review cases (inverted; each was a demonstrated escape) ----
+    #[test]
+    fn r2_escaped_quote_hides_separator() {
+        let (_b, ws) = atk_setup("r2eq");
+        assert!(check_bash_paths("echo \\\"; cat ../secret.txt; echo \\\"", &ws).is_err());
+        assert!(check_bash_paths("echo \\\"; cat /etc/passwd; echo \\\"", &ws).is_err());
+    }
+    #[test]
+    fn r2_comment_quote_hides_newline() {
+        let (_b, ws) = atk_setup("r2cq");
+        assert!(check_bash_paths("echo hi # '\ncat ../secret.txt # '", &ws).is_err());
+    }
+    #[test]
+    fn r2_rw_redirect() {
+        let (_b, ws) = atk_setup("r2rw");
+        assert!(check_bash_paths("cat <>../secret.txt", &ws).is_err());
+    }
+    #[test]
+    fn r2_chained_redirects() {
+        let (_b, ws) = atk_setup("r2ch");
+        assert!(check_bash_paths("cat <empty.txt<../secret.txt", &ws).is_err());
+        assert!(check_bash_paths("echo PWNED <empty.txt>../pwned.txt", &ws).is_err());
+        assert!(check_bash_paths("echo PWNED >&../pwned.txt", &ws).is_err());
+    }
+    #[test]
+    fn r2_dot_globs() {
+        let (_b, ws) = atk_setup("r2glob");
+        assert!(check_bash_paths("grep -r TOPSECRET .?", &ws).is_err());
+        assert!(check_bash_paths("grep -r TOPSECRET .*", &ws).is_err());
+    }
+    #[test]
+    fn r2_regression_legit_still_allowed() {
+        let (_b, ws) = atk_setup("r2ok");
+        assert!(check_bash_paths("grep -r foo src/ && ls", &ws).is_ok());
+        assert!(check_bash_paths("cat empty.txt", &ws).is_ok());
+        assert!(check_bash_paths("cd sub && ls > out.txt", &ws).is_ok());
     }
 }
