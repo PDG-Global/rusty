@@ -1068,6 +1068,78 @@ mod tests {
         assert!(!modified); // all in KEEP_RECENT window
     }
 
+    #[test]
+    fn micro_compact_preserves_tool_identity() {
+        use rusty_core::ContentBlock;
+
+        // First message is in the old group; clearing must keep the block's
+        // identity (tool_use_id / is_error) so later turns still match it.
+        let mut msgs: Vec<Message> = (0..11)
+            .map(|i| {
+                if i == 0 {
+                    Message::user_blocks(vec![ContentBlock::ToolResult {
+                        tool_use_id: "call-42".into(),
+                        content: "x".repeat(1000),
+                        is_error: Some(true),
+                    }])
+                } else {
+                    Message::assistant("ok")
+                }
+            })
+            .collect();
+
+        assert!(micro_compact(&mut msgs));
+        let (id, is_error, content) = match &msgs[0].content {
+            rusty_core::MessageContent::Blocks(blocks) => match &blocks[0] {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => (tool_use_id.clone(), *is_error, content.clone()),
+                _ => panic!("expected ToolResult"),
+            },
+            _ => panic!("expected Blocks"),
+        };
+        assert_eq!(id, "call-42");
+        assert_eq!(is_error, Some(true));
+        assert!(content.contains("Old tool result content cleared"));
+        // Second pass: placeholder is short, nothing further is cleared.
+        assert!(!micro_compact(&mut msgs));
+    }
+
+    #[test]
+    fn estimate_tokens_counts_tool_blocks() {
+        use rusty_core::ContentBlock;
+
+        let plain = vec![Message::user("hi")];
+        let with_tool = vec![
+            Message::user("hi"),
+            Message::assistant_blocks(vec![ContentBlock::ToolUse {
+                id: "call-1".into(),
+                name: "read".into(),
+                input: serde_json::json!({"path": "src/main.rs"}),
+            }]),
+            Message::user_blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "call-1".into(),
+                content: "file contents".repeat(40),
+                is_error: Some(false),
+            }]),
+        ];
+        assert!(estimate_tokens(&with_tool) > estimate_tokens(&plain));
+    }
+
+    #[test]
+    fn find_clean_split_never_returns_zero() {
+        let msgs = vec![
+            Message::user("a"),
+            Message::assistant("b"),
+            Message::user("c"),
+        ];
+        // desired clamps to >= 1, so 0 (nothing to summarise) is never a split.
+        assert_ne!(find_clean_split(&msgs, 0), Some(0));
+        assert_eq!(find_clean_split(&msgs, 0), Some(2));
+    }
+
     // ── CheckpointTier ───────────────────────────────────────────────
 
     #[test]
