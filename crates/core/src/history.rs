@@ -240,6 +240,131 @@ mod tests {
         assert!(diff < 1000, "created_at and updated_at differ by {diff}μs");
     }
 
+    #[tokio::test]
+    async fn save_load_roundtrip_preserves_messages() {
+        use crate::{ContentBlock, Message, MessageContent};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = ConversationSession::new("test-model".into(), "/tmp/work".into());
+        session.name = Some("resume-me".into());
+        session.messages.push(Message::user("first request"));
+        session.messages.push(Message::assistant_blocks(vec![ContentBlock::ToolUse {
+            id: "call-1".into(),
+            name: "read".into(),
+            input: serde_json::json!({"path": "src/main.rs"}),
+        }]));
+        session.messages.push(Message::user_blocks(vec![ContentBlock::ToolResult {
+            tool_use_id: "call-1".into(),
+            content: "file body".into(),
+            is_error: Some(false),
+        }]));
+        session.messages.push(Message::assistant("done"));
+        let id = session.id.clone();
+
+        session.save(dir.path()).await.unwrap();
+        let loaded = ConversationSession::load(dir.path(), &id)
+            .await
+            .unwrap()
+            .expect("session loads");
+        assert_eq!(loaded.id, id);
+        assert_eq!(loaded.model, "test-model");
+        assert_eq!(loaded.name.as_deref(), Some("resume-me"));
+        assert_eq!(loaded.messages.len(), 4);
+        assert!(matches!(
+            &loaded.messages[0].content,
+            MessageContent::Text(t) if t == "first request"
+        ));
+        assert!(matches!(
+            &loaded.messages[3].content,
+            MessageContent::Text(t) if t == "done"
+        ));
+        // The tool call/result pair survives intact for resume.
+        match &loaded.messages[1].content {
+            MessageContent::Blocks(blocks) => match &blocks[0] {
+                ContentBlock::ToolUse { id, name, .. } => {
+                    assert_eq!(id, "call-1");
+                    assert_eq!(name, "read");
+                }
+                _ => panic!("expected ToolUse"),
+            },
+            _ => panic!("expected Blocks"),
+        }
+        match &loaded.messages[2].content {
+            MessageContent::Blocks(blocks) => match &blocks[0] {
+                ContentBlock::ToolResult {
+                    tool_use_id, content, ..
+                } => {
+                    assert_eq!(tool_use_id, "call-1");
+                    assert_eq!(content, "file body");
+                }
+                _ => panic!("expected ToolResult"),
+            },
+            _ => panic!("expected Blocks"),
+        }
+    }
+
+    #[tokio::test]
+    async fn load_missing_session_returns_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ConversationSession::load(dir.path(), "no-such-id")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn load_sanitizes_orphaned_tool_results() {
+        use crate::{ContentBlock, Message};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = ConversationSession::new("m".into(), "d".into());
+        session.messages.push(Message::assistant_blocks(vec![
+            ContentBlock::ToolUse {
+                id: "valid-1".into(),
+                name: "read".into(),
+                input: serde_json::json!({}),
+            },
+        ]));
+        session.messages.push(Message::user_blocks(vec![
+            ContentBlock::ToolResult {
+                tool_use_id: "valid-1".into(),
+                content: "keep me".into(),
+                is_error: Some(false),
+            },
+            ContentBlock::ToolResult {
+                tool_use_id: "".into(),
+                content: "empty id".into(),
+                is_error: Some(false),
+            },
+            ContentBlock::ToolResult {
+                tool_use_id: "unknown-9".into(),
+                content: "no matching call".into(),
+                is_error: Some(false),
+            },
+        ]));
+        let id = session.id.clone();
+        session.save(dir.path()).await.unwrap();
+
+        let loaded = ConversationSession::load(dir.path(), &id)
+            .await
+            .unwrap()
+            .expect("session loads");
+        let results: Vec<&ContentBlock> = match &loaded.messages[1].content {
+            crate::MessageContent::Blocks(blocks) => blocks
+                .iter()
+                .filter(|b| matches!(b, ContentBlock::ToolResult { .. }))
+                .collect(),
+            _ => panic!("expected Blocks"),
+        };
+        assert_eq!(results.len(), 1, "only the valid tool result survives");
+        match results[0] {
+            ContentBlock::ToolResult { tool_use_id, .. } => {
+                assert_eq!(tool_use_id, "valid-1");
+            }
+            _ => unreachable!(),
+        }
+    }
+
     #[test]
     fn new_sessions_have_unique_ids() {
         let s1 = ConversationSession::new("m".into(), "d".into());
