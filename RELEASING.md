@@ -25,7 +25,8 @@ a tag, and a published build — in that order. This mirrors the v0.3.1 flow
 4. After the pull request merges, create an annotated tag on the merge
    commit: `git tag -a vX.Y.Z -m "vX.Y.Z"` and push the tag.
 5. Build and publish from the tag, and verify the published artifact
-   reports the new version (`rusty --version`).
+   reports the new version (`rusty --version`). Publish a SHA-256 checksum
+   for each build artifact alongside it.
 
 ## Hygiene
 
