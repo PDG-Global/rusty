@@ -516,6 +516,10 @@ pub struct Settings {
     /// Where API credentials are stored (keyring or settings file).
     #[serde(default)]
     pub credential_store: CredentialStore,
+    /// What `fixup()` changed on load that the user should hear about, such
+    /// as an entry moved to a different host. Never saved.
+    #[serde(skip)]
+    pub notices: Vec<String>,
 }
 
 impl Default for Settings {
@@ -532,10 +536,18 @@ impl Default for Settings {
             permissions: HashMap::new(),
             allowed_tools: Vec::new(),
             credential_store: CredentialStore::default(),
+            notices: Vec::new(),
         }
     }
 }
 
+
+/// The host (and port) of a base URL, for comparing where requests go.
+fn url_host(base: &str) -> &str {
+    let rest = base.split_once("://").map_or(base, |(_, r)| r);
+    let rest = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    rest.rsplit_once('@').map_or(rest, |(_, h)| h)
+}
 
 impl Settings {
     pub async fn load() -> anyhow::Result<Self> {
@@ -585,48 +597,95 @@ impl Settings {
     }
 
     /// Patch existing model entries with known-good defaults for providers
-    /// that require specific settings (e.g. Kimi requires temperature=1 and
-    /// X-Title header, MiMo/DeepSeek support thinking). Also migrates Zhipu
-    /// GLM entries to their corrected endpoints (the original hardcoded
-    /// defaults pointed at the wrong URLs). Called after `migrate()`.
-    /// Idempotent.
+    /// that require specific settings: Kimi needs the X-Title header, and
+    /// Anthropic, Kimi, MiniMax and MiMo set the temperature themselves, so
+    /// none is sent. MiMo/DeepSeek/Kimi support thinking. Model IDs the
+    /// provider has retired move to their documented replacements, and
+    /// Zhipu GLM entries on the original wrong URLs move to the right ones.
+    /// Called after `migrate()`. Idempotent.
     pub fn fixup(&mut self) {
+        let mut notices = Vec::new();
         for entry in &mut self.models {
             let name_lower = entry.name.to_lowercase();
             let base_lower = entry.api_base.to_lowercase();
             let is_zhipu = name_lower.starts_with("zhipu") || base_lower.contains("bigmodel.cn")
                 || base_lower.contains("z.ai");
 
-            // Migrate Zhipu GLM endpoints to their correct URLs.
-            // zhipu-cn: the coding endpoint lives at open.bigmodel.cn
-            //   (legacy default was api.z.ai/api/coding/paas/v4).
-            // zhipu-global: the overseas endpoint uses the Anthropic wire
-            //   format at api.z.ai/api/anthropic (legacy default was
-            //   open.bigmodel.cn/api/paas/v4/ as an OpenAI endpoint).
+            // Migrate Zhipu GLM entries off the original wrong defaults.
+            // zhipu-global: the legacy default open.bigmodel.cn/api/paas/v4/
+            //   moves to the OpenAI-format coding endpoint at api.z.ai. The
+            //   coding and Anthropic-format endpoints both work and stay.
+            // zhipu-cn: the legacy default api.z.ai/api/coding/paas/v4 (and
+            //   the old bigmodel path) move to open.bigmodel.cn's coding
+            //   endpoint. Only entries named for China move off api.z.ai, so
+            //   a custom-named entry on the global endpoint stays put.
+            // A move to another host is reported, since the saved key goes too.
             if is_zhipu {
+                let old_base = entry.api_base.clone();
                 let is_global = name_lower.contains("global") || base_lower.contains("/anthropic");
                 if is_global {
-                    if entry.api_base != "https://api.z.ai/api/anthropic" {
-                        entry.api_base = "https://api.z.ai/api/anthropic".into();
+                    if entry.api_base == "https://open.bigmodel.cn/api/paas/v4/" {
+                        entry.api_base = "https://api.z.ai/api/coding/paas/v4".into();
+                        entry.provider = ProviderType::OpenAI;
                     }
-                    entry.provider = ProviderType::Anthropic;
-                } else if base_lower.contains("z.ai/api/coding")
+                } else if (base_lower.contains("z.ai/api/coding") && name_lower.contains("cn"))
                     || entry.api_base == "https://open.bigmodel.cn/api/paas/v4/"
                 {
                     entry.api_base = "https://open.bigmodel.cn/api/coding/paas/v4".into();
                     entry.provider = ProviderType::OpenAI;
                 }
+                let (from, to) = (url_host(&old_base), url_host(&entry.api_base));
+                if !from.eq_ignore_ascii_case(to) {
+                    notices.push(format!("moved {} from {from} to {to}", entry.name));
+                }
             }
 
-            let is_kimi = name_lower.contains("kimi") || base_lower.contains("kimi.com");
+            let is_kimi = name_lower.contains("kimi")
+                || base_lower.contains("kimi.com")
+                || base_lower.contains("kimi.ai");
             let is_mimo = name_lower.starts_with("xiaomi")
                 || base_lower.contains("xiaomimimo.com");
             let is_deepseek = name_lower.starts_with("deepseek")
                 || base_lower.contains("api.deepseek.com");
+            let is_minimax = base_lower.contains("minimax.io")
+                || base_lower.contains("minimaxi.com")
+                || base_lower.contains("minimax.cn");
+            let is_anthropic = base_lower.contains("api.anthropic.com");
+
+            // These providers fix the temperature and reject or ignore any
+            // other value, so none is sent.
+            if is_kimi || is_mimo || is_minimax || is_anthropic {
+                entry.temperature = None;
+            }
+
+            // Retired model IDs move to the provider's documented replacements.
+            let retired: &[(&str, &str)] = if is_kimi {
+                &[("kimi-for-coding", "k3.1-pro"), ("kimi-for-coding-highspeed", "k3.2-flash")]
+            } else if is_mimo {
+                &[("mimo-v2.5-pro", "mimo-v2.6-pro"), ("mimo-v2.5", "mimo-v2.6-flash")]
+            } else {
+                &[]
+            };
+            if !retired.is_empty() {
+                let replace = |id: &str| {
+                    retired
+                        .iter()
+                        .find(|(old, _)| *old == id)
+                        .map_or(id.to_string(), |(_, new)| new.to_string())
+                };
+                entry.model = replace(&entry.model);
+                entry.fast_model = entry.fast_model.as_deref().map(replace);
+                let mut models: Vec<String> = Vec::new();
+                for m in entry.available_models.iter().map(|m| replace(m)) {
+                    if !models.contains(&m) {
+                        models.push(m);
+                    }
+                }
+                entry.available_models = models;
+            }
 
             if is_kimi {
-                // Kimi requires temperature=1 and X-Title header to identify as coding agent
-                entry.temperature = Some(1.0);
+                // Kimi wants the X-Title header to identify a coding agent
                 let headers = entry.extra_headers.get_or_insert_with(HashMap::new);
                 headers.insert("X-Title".to_string(), "Rusty".to_string());
                 // Kimi supports reasoning_content for thinking
@@ -640,6 +699,7 @@ impl Settings {
                 }
             }
         }
+        self.notices.extend(notices);
     }
 
     pub async fn save(&self) -> anyhow::Result<()> {
@@ -1153,7 +1213,7 @@ mod tests {
     }
 
     #[test]
-    fn fixup_kimi_sets_temperature_and_thinking() {
+    fn fixup_kimi_drops_temperature_and_sets_thinking() {
         let mut settings = Settings::default();
         settings.models.push(ModelEntry {
             group: "Kimi".into(),
@@ -1170,7 +1230,7 @@ mod tests {
             fast_model: None,
         });
         settings.fixup();
-        assert_eq!(settings.models[0].temperature, Some(1.0));
+        assert_eq!(settings.models[0].temperature, None);
         assert_eq!(settings.models[0].thinking_budget, Some(4096));
         let headers = settings.models[0].extra_headers.as_ref().unwrap();
         assert_eq!(headers.get("X-Title").unwrap(), "Rusty");
@@ -1244,7 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn fixup_migrates_zhipu_global_to_anthropic_endpoint() {
+    fn fixup_migrates_legacy_zhipu_global_to_coding_endpoint() {
         let mut settings = Settings::default();
         settings.models.push(ModelEntry {
             group: "Zhipu GLM".into(),
@@ -1263,9 +1323,179 @@ mod tests {
         settings.fixup();
         assert_eq!(
             settings.models[0].api_base,
-            "https://api.z.ai/api/anthropic"
+            "https://api.z.ai/api/coding/paas/v4"
         );
-        assert_eq!(settings.models[0].provider, ProviderType::Anthropic);
+        assert_eq!(settings.models[0].provider, ProviderType::OpenAI);
+    }
+
+    fn entry_at(name: &str, provider: ProviderType, base: &str, model: &str) -> ModelEntry {
+        ModelEntry {
+            group: String::new(),
+            name: name.into(),
+            provider,
+            api_base: base.into(),
+            model: model.into(),
+            available_models: vec![],
+            max_tokens: 8192,
+            temperature: Some(0.7),
+            thinking_budget: None,
+            extra_headers: None,
+            context_window: None,
+            fast_model: None,
+        }
+    }
+
+    #[test]
+    fn fixup_reports_zhipu_host_moves_both_ways() {
+        let mut settings = Settings::default();
+        // Global on the legacy China default moves to api.z.ai.
+        settings.models.push(entry_at(
+            "zhipu-global",
+            ProviderType::OpenAI,
+            "https://open.bigmodel.cn/api/paas/v4/",
+            "glm-5.4",
+        ));
+        // China on the legacy api.z.ai default moves to open.bigmodel.cn.
+        settings.models.push(entry_at(
+            "zhipu-cn",
+            ProviderType::OpenAI,
+            "https://api.z.ai/api/coding/paas/v4",
+            "glm-5.4",
+        ));
+        // China on the old bigmodel path: same host, nothing to report.
+        settings.models.push(entry_at(
+            "zhipu-cn-old",
+            ProviderType::OpenAI,
+            "https://open.bigmodel.cn/api/paas/v4/",
+            "glm-5.4",
+        ));
+        settings.fixup();
+        assert_eq!(
+            settings.notices,
+            vec![
+                "moved zhipu-global from open.bigmodel.cn to api.z.ai",
+                "moved zhipu-cn from api.z.ai to open.bigmodel.cn",
+            ]
+        );
+        assert_eq!(settings.models[2].api_base, "https://open.bigmodel.cn/api/coding/paas/v4");
+        // Once moved, a second load reports nothing.
+        settings.notices.clear();
+        settings.fixup();
+        assert!(settings.notices.is_empty());
+        // Notices are never saved.
+        assert!(!serde_json::to_string(&settings).unwrap().contains("moved"));
+    }
+
+    #[test]
+    fn fixup_keeps_a_custom_named_entry_on_the_global_endpoint() {
+        let mut settings = Settings::default();
+        settings.models.push(entry_at(
+            "glm",
+            ProviderType::OpenAI,
+            "https://api.z.ai/api/coding/paas/v4",
+            "glm-5.4",
+        ));
+        settings.fixup();
+        assert_eq!(settings.models[0].api_base, "https://api.z.ai/api/coding/paas/v4");
+        assert!(settings.notices.is_empty());
+    }
+
+    #[test]
+    fn url_host_takes_host_and_port() {
+        assert_eq!(url_host("https://api.z.ai/api/coding/paas/v4"), "api.z.ai");
+        assert_eq!(url_host("http://user@local-llm:8000/v1"), "local-llm:8000");
+        assert_eq!(url_host("https://open.bigmodel.cn/api/paas/v4/"), "open.bigmodel.cn");
+    }
+
+    #[test]
+    fn fixup_leaves_working_zhipu_global_endpoints_alone() {
+        // The preset's OpenAI-format coding endpoint used to be rewritten to
+        // the Anthropic one on every load; both work, so neither moves.
+        let mut settings = Settings::default();
+        settings.models.push(entry_at(
+            "zhipu-global",
+            ProviderType::OpenAI,
+            "https://api.z.ai/api/coding/paas/v4",
+            "glm-5.4",
+        ));
+        settings.models.push(entry_at(
+            "zhipu-global-anthropic",
+            ProviderType::Anthropic,
+            "https://api.z.ai/api/anthropic",
+            "glm-5.4",
+        ));
+        settings.fixup();
+        assert_eq!(settings.models[0].api_base, "https://api.z.ai/api/coding/paas/v4");
+        assert_eq!(settings.models[0].provider, ProviderType::OpenAI);
+        assert_eq!(settings.models[1].api_base, "https://api.z.ai/api/anthropic");
+        assert_eq!(settings.models[1].provider, ProviderType::Anthropic);
+    }
+
+    #[test]
+    fn fixup_moves_retired_model_ids() {
+        let mut settings = Settings::default();
+        let mut kimi = entry_at(
+            "kimi-global",
+            ProviderType::OpenAI,
+            "https://api.kimi.com/coding/v1",
+            "kimi-for-coding",
+        );
+        kimi.available_models =
+            vec!["kimi-for-coding".into(), "kimi-for-coding-highspeed".into(), "k3.1-pro".into()];
+        kimi.fast_model = Some("kimi-for-coding-highspeed".into());
+        settings.models.push(kimi);
+        let mut mimo = entry_at(
+            "xiaomi-cn",
+            ProviderType::OpenAI,
+            "https://token-plan-cn.xiaomimimo.com/v1",
+            "mimo-v2.5-pro",
+        );
+        mimo.available_models = vec!["mimo-v2.5-pro".into(), "mimo-v2.5".into()];
+        settings.models.push(mimo);
+        // Another provider's model called the same is left alone.
+        settings.models.push(entry_at(
+            "router",
+            ProviderType::OpenAI,
+            "https://router.example.com/v1",
+            "mimo-v2.5-pro",
+        ));
+        settings.fixup();
+        let kimi = &settings.models[0];
+        assert_eq!(kimi.model, "k3.1-pro");
+        assert_eq!(kimi.fast_model.as_deref(), Some("k3.2-flash"));
+        assert_eq!(kimi.available_models, vec!["k3.1-pro", "k3.2-flash"]);
+        let mimo = &settings.models[1];
+        assert_eq!(mimo.model, "mimo-v2.6-pro");
+        assert_eq!(mimo.available_models, vec!["mimo-v2.6-pro", "mimo-v2.6-flash"]);
+        assert_eq!(settings.models[2].model, "mimo-v2.5-pro");
+        // Idempotent.
+        let before = serde_json::to_string(&settings.models).unwrap();
+        settings.fixup();
+        assert_eq!(serde_json::to_string(&settings.models).unwrap(), before);
+    }
+
+    #[test]
+    fn fixup_drops_temperature_where_the_provider_fixes_it() {
+        let mut settings = Settings::default();
+        for (name, provider, base) in [
+            ("anthropic", ProviderType::Anthropic, "https://api.anthropic.com/v1"),
+            ("minimax-cn", ProviderType::OpenAI, "https://api.minimaxi.com/v1"),
+            ("xiaomi-global", ProviderType::OpenAI, "https://token-plan-sgp.xiaomimimo.com/v1"),
+            ("kimi-global", ProviderType::OpenAI, "https://api.kimi.ai/coding/v1"),
+        ] {
+            settings.models.push(entry_at(name, provider, base, "m"));
+        }
+        settings.models.push(entry_at(
+            "openai",
+            ProviderType::OpenAI,
+            "https://api.openai.com/v1",
+            "m",
+        ));
+        settings.fixup();
+        for m in &settings.models[..4] {
+            assert_eq!(m.temperature, None, "{}", m.name);
+        }
+        assert_eq!(settings.models[4].temperature, Some(0.7));
     }
 
     #[test]

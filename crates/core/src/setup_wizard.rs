@@ -18,6 +18,8 @@ pub struct ProviderPreset {
     pub name: &'static str,
     /// Registry identifier used for `active_model` and per-model API keys.
     pub entry_name: &'static str,
+    /// Short names `--preset` also accepts for this entry (besides `entry_name`).
+    pub cli_names: &'static [&'static str],
     /// Provider group for hierarchical display: "Xiaomi", "Kimi", etc.
     pub group: &'static str,
     pub api_base: &'static str,
@@ -29,8 +31,11 @@ pub struct ProviderPreset {
     pub provider: ProviderType,
     /// Optional extra HTTP headers to send with every request.
     pub extra_headers: Option<Vec<(&'static str, &'static str)>>,
-    /// Sampling temperature. Defaults to 0.7 if not set.
+    /// Sampling temperature. `None` leaves it to the provider: several
+    /// (Anthropic, Kimi, MiniMax, MiMo) fix it and reject or ignore others.
     pub temperature: Option<f32>,
+    /// Longest reply in tokens.
+    pub max_tokens: u32,
     /// Context window in tokens, if documented for the default model.
     pub context_window: Option<u32>,
     /// Thinking/reasoning token budget. None means thinking is not supported.
@@ -46,234 +51,294 @@ impl ProviderPreset {
             Self {
                 name: "Xiaomi MiMo (Global)",
                 entry_name: "xiaomi-global",
+                cli_names: &[],
                 group: "Xiaomi MiMo",
                 api_base: "https://token-plan-sgp.xiaomimimo.com/v1",
-                default_model: "mimo-v2.5-pro",
-
-                context_window: Some(1_048_576),
-                available_models: &["mimo-v2.5-pro", "mimo-v2.5"],
+                default_model: "mimo-v2.6-pro",
+                available_models: &["mimo-v2.6-pro", "mimo-v2.6-flash"],
                 needs_key: true,
                 provider: ProviderType::OpenAI,
                 extra_headers: None,
                 temperature: None,
+                max_tokens: 32_768,
+                context_window: Some(1_048_576),
                 thinking_budget: Some(4096),
-                fast_model: None,
+                fast_model: Some("mimo-v2.6-flash"),
             },
             Self {
                 name: "Xiaomi MiMo (China)",
                 entry_name: "xiaomi-cn",
+                cli_names: &["xiaomi", "mimo"],
                 group: "Xiaomi MiMo",
                 api_base: "https://token-plan-cn.xiaomimimo.com/v1",
-                default_model: "mimo-v2.5-pro",
-
-                context_window: Some(1_048_576),
-                available_models: &["mimo-v2.5-pro", "mimo-v2.5"],
+                default_model: "mimo-v2.6-pro",
+                available_models: &["mimo-v2.6-pro", "mimo-v2.6-flash"],
                 needs_key: true,
                 provider: ProviderType::OpenAI,
                 extra_headers: None,
                 temperature: None,
+                max_tokens: 32_768,
+                context_window: Some(1_048_576),
                 thinking_budget: Some(4096),
-                fast_model: None,
+                fast_model: Some("mimo-v2.6-flash"),
             },
             Self {
                 name: "Kimi (Global)",
                 entry_name: "kimi-global",
+                cli_names: &[],
                 group: "Kimi",
-                api_base: "https://api.kimi.com/coding/v1",
-                default_model: "kimi-for-coding",
-
-                context_window: Some(1_048_576),
-                available_models: &["kimi-for-coding", "kimi-for-coding-highspeed", "k3.1-pro", "k3"],
+                api_base: "https://api.kimi.ai/coding/v1",
+                default_model: "k3.1-pro",
+                available_models: &["k3.1-pro", "k3.2-flash", "k3.1-pro-highspeed"],
                 needs_key: true,
                 provider: ProviderType::OpenAI,
                 extra_headers: Some(vec![("X-Title", "Rusty")]),
-                temperature: Some(1.0),
+                temperature: None,
+                max_tokens: 32_768,
+                context_window: Some(1_048_576),
                 thinking_budget: Some(4096),
-                fast_model: Some("kimi-for-coding-highspeed"),
+                fast_model: Some("k3.2-flash"),
             },
             Self {
                 name: "Kimi (China)",
                 entry_name: "kimi-cn",
+                cli_names: &["kimi", "moonshot"],
                 group: "Kimi",
                 api_base: "https://api.kimi.com/coding/v1",
-                default_model: "kimi-for-coding",
-
-                context_window: Some(1_048_576),
-                available_models: &["kimi-for-coding", "kimi-for-coding-highspeed", "k3.1-pro", "k3"],
+                default_model: "k3.1-pro",
+                available_models: &["k3.1-pro", "k3.2-flash", "k3.1-pro-highspeed"],
                 needs_key: true,
                 provider: ProviderType::OpenAI,
                 extra_headers: Some(vec![("X-Title", "Rusty")]),
-                temperature: Some(1.0),
+                temperature: None,
+                max_tokens: 32_768,
+                context_window: Some(1_048_576),
                 thinking_budget: Some(4096),
-                fast_model: Some("kimi-for-coding-highspeed"),
+                fast_model: Some("k3.2-flash"),
             },
             Self {
                 name: "DeepSeek (Global)",
                 entry_name: "deepseek-global",
+                cli_names: &["deepseek"],
                 group: "DeepSeek",
                 api_base: "https://api.deepseek.com",
                 default_model: "deepseek-v4-pro",
-
-                context_window: Some(1_048_576),
                 available_models: &["deepseek-v4-pro", "deepseek-flash"],
                 needs_key: true,
                 provider: ProviderType::OpenAI,
                 extra_headers: None,
                 temperature: None,
+                max_tokens: 384_000,
+                context_window: Some(1_048_576),
                 thinking_budget: Some(4096),
                 fast_model: Some("deepseek-flash"),
             },
             Self {
                 name: "DeepSeek (China)",
                 entry_name: "deepseek-cn",
+                cli_names: &[],
                 group: "DeepSeek",
                 api_base: "https://api.deepseek.com",
                 default_model: "deepseek-v4-pro",
-
-                context_window: Some(1_048_576),
                 available_models: &["deepseek-v4-pro", "deepseek-flash"],
                 needs_key: true,
                 provider: ProviderType::OpenAI,
                 extra_headers: None,
                 temperature: None,
+                max_tokens: 384_000,
+                context_window: Some(1_048_576),
                 thinking_budget: Some(4096),
                 fast_model: Some("deepseek-flash"),
             },
             Self {
                 name: "Zhipu GLM (Global)",
                 entry_name: "zhipu-global",
+                cli_names: &["zhipu", "glm"],
                 group: "Zhipu GLM",
                 api_base: "https://api.z.ai/api/coding/paas/v4",
-                default_model: "glm-5.3",
-
-                context_window: None,
-                available_models: &["glm-5.3", "glm-5.3-flash"],
+                default_model: "glm-5.4",
+                available_models: &["glm-5.4", "glm-5.3-flash", "glm-5.3"],
                 needs_key: true,
                 provider: ProviderType::OpenAI,
                 extra_headers: None,
                 temperature: None,
+                max_tokens: 32_768,
+                context_window: Some(512_000),
                 thinking_budget: None,
                 fast_model: Some("glm-5.3-flash"),
             },
             Self {
                 name: "Zhipu GLM (China)",
                 entry_name: "zhipu-cn",
+                cli_names: &[],
                 group: "Zhipu GLM",
                 api_base: "https://open.bigmodel.cn/api/coding/paas/v4",
-                default_model: "glm-5.3",
-
-                context_window: None,
-                available_models: &["glm-5.3", "glm-5.3-flash"],
+                default_model: "glm-5.4",
+                available_models: &["glm-5.4", "glm-5.3-flash", "glm-5.3"],
                 needs_key: true,
                 provider: ProviderType::OpenAI,
                 extra_headers: None,
                 temperature: None,
+                max_tokens: 32_768,
+                context_window: Some(512_000),
                 thinking_budget: None,
                 fast_model: Some("glm-5.3-flash"),
             },
             Self {
                 name: "MiniMax (Global)",
                 entry_name: "minimax-global",
+                cli_names: &["minimax"],
                 group: "MiniMax",
                 api_base: "https://api.minimax.io/v1",
-                default_model: "MiniMax-M3",
-
-                context_window: Some(1_048_576),
-                available_models: &["MiniMax-M3", "MiniMax-M3.1-Flash"],
+                default_model: "MiniMax-M4",
+                available_models: &["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"],
                 needs_key: true,
                 provider: ProviderType::OpenAI,
                 extra_headers: None,
                 temperature: None,
+                max_tokens: 32_768,
+                context_window: Some(1_000_000),
                 thinking_budget: None,
                 fast_model: Some("MiniMax-M3.1-Flash"),
             },
             Self {
                 name: "MiniMax (China)",
                 entry_name: "minimax-cn",
+                cli_names: &[],
                 group: "MiniMax",
-                api_base: "https://api.minimaxi.com/v1",
-                default_model: "MiniMax-M3",
-
-                context_window: Some(1_048_576),
-                available_models: &["MiniMax-M3", "MiniMax-M3.1-Flash"],
+                api_base: "https://api.minimax.cn/v1",
+                default_model: "MiniMax-M4",
+                available_models: &["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"],
                 needs_key: true,
                 provider: ProviderType::OpenAI,
                 extra_headers: None,
                 temperature: None,
+                max_tokens: 32_768,
+                context_window: Some(1_000_000),
                 thinking_budget: None,
                 fast_model: Some("MiniMax-M3.1-Flash"),
             },
             Self {
                 name: "OpenAI",
                 entry_name: "openai",
+                cli_names: &[],
                 group: "OpenAI",
                 api_base: "https://api.openai.com/v1",
-                default_model: "gpt-6.1-sol",
-
-                context_window: None,
-                available_models: &["gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna"],
+                default_model: "gpt-6.2-sol",
+                available_models: &["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-sol", "gpt-6-luna"],
                 needs_key: true,
                 provider: ProviderType::OpenAI,
                 extra_headers: None,
                 temperature: None,
+                max_tokens: 32_768,
+                context_window: Some(1_050_000),
                 thinking_budget: None,
                 fast_model: Some("gpt-6-luna"),
             },
             Self {
                 name: "Anthropic",
                 entry_name: "anthropic",
+                cli_names: &["claude"],
                 group: "Anthropic",
                 api_base: "https://api.anthropic.com/v1",
-                default_model: "claude-sonnet-5-5",
-
-                context_window: Some(1_000_000),
-                available_models: &[
-                    "claude-sonnet-5-5",
-                    "claude-opus-5-5",
-                    "claude-haiku-5-5",
-                    "claude-fable-5-1",
-                ],
+                default_model: "claude-sonnet-5-6",
+                available_models: &["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5", "claude-fable-5-2"],
                 needs_key: true,
                 provider: ProviderType::Anthropic,
                 extra_headers: None,
                 temperature: None,
+                max_tokens: 32_768,
+                context_window: Some(1_000_000),
                 thinking_budget: None,
                 fast_model: Some("claude-haiku-5-5"),
             },
             Self {
                 name: "Ollama (local)",
                 entry_name: "ollama",
+                cli_names: &[],
                 group: "Ollama",
                 api_base: "http://localhost:11434/v1",
                 default_model: "qwen3-coder:30b",
-
-                context_window: Some(262_144),
                 available_models: &["qwen3-coder:30b", "gpt-oss:20b", "gpt-oss:120b"],
                 needs_key: false,
                 provider: ProviderType::OpenAI,
                 extra_headers: None,
                 temperature: None,
+                max_tokens: 16_384,
+                context_window: Some(262_144),
                 thinking_budget: None,
                 fast_model: None,
             },
             Self {
                 name: "Custom (OpenAI-compatible)",
                 entry_name: "custom",
+                cli_names: &[],
                 group: "Custom",
                 api_base: "http://localhost:8080/v1",
                 default_model: "default",
-
-                context_window: None,
                 available_models: &[],
                 needs_key: true,
                 provider: ProviderType::OpenAI,
                 extra_headers: None,
                 temperature: None,
+                max_tokens: 16_384,
+                context_window: None,
                 thinking_budget: None,
                 fast_model: None,
             },
         ]
     }
+
+    /// The registry entry this preset describes.
+    pub fn to_entry(&self) -> ModelEntry {
+        ModelEntry {
+            group: self.group.to_string(),
+            name: self.entry_name.to_string(),
+            provider: self.provider,
+            api_base: self.api_base.to_string(),
+            model: self.default_model.to_string(),
+            available_models: self.available_models.iter().map(|m| m.to_string()).collect(),
+            max_tokens: self.max_tokens,
+            temperature: self.temperature,
+            thinking_budget: self.thinking_budget,
+            extra_headers: self
+                .extra_headers
+                .as_ref()
+                .map(|h| h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()),
+            context_window: self.context_window,
+            fast_model: self.fast_model.map(str::to_string),
+        }
+    }
+
+    /// The entries shown in /settings before anything is saved: every preset
+    /// except the blank custom one.
+    pub fn default_entries() -> Vec<ModelEntry> {
+        Self::all()
+            .iter()
+            .filter(|p| p.entry_name != "custom")
+            .map(Self::to_entry)
+            .collect()
+    }
+
+    /// The preset `--preset <name>` picks: an entry name (`kimi-global`) or a
+    /// short name (`kimi`).
+    pub fn find(name: &str) -> Option<Self> {
+        let name = name.trim().to_ascii_lowercase();
+        Self::all()
+            .into_iter()
+            .filter(|p| p.entry_name != "custom")
+            .find(|p| p.entry_name == name || p.cli_names.contains(&name.as_str()))
+    }
+
+    /// Every name `--preset` accepts, for its error message.
+    pub fn cli_choices() -> Vec<&'static str> {
+        Self::all()
+            .iter()
+            .filter(|p| p.entry_name != "custom")
+            .flat_map(|p| p.cli_names.iter().copied().chain(std::iter::once(p.entry_name)))
+            .collect()
+    }
+
 }
 
 /// Check if this is the first run (no settings file exists yet).
@@ -555,19 +620,12 @@ pub async fn run_setup_wizard() -> Result<bool, RustyError> {
     };
 
     // Build model registry entry from the preset and user input.
+    // The temperature stays the preset's: no default is added, since several
+    // providers reject any value they don't set themselves.
     let entry = ModelEntry {
-        group: preset.group.to_string(),
-        name: preset.entry_name.to_string(),
-        provider: preset.provider,
         api_base: api_base.trim_end_matches('/').to_string(),
         model: model.trim().to_string(),
-        available_models: preset.available_models.iter().map(|s| s.to_string()).collect(),
-        max_tokens: 16_384,
-        temperature: Some(preset.temperature.unwrap_or(0.7)),
-        thinking_budget: preset.thinking_budget,
-        fast_model: preset.fast_model.map(|m| m.to_string()),
-        extra_headers: preset.extra_headers.clone().map(|h| h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()),
-        context_window: preset.context_window,
+        ..preset.to_entry()
     };
     settings.add_model(entry);
     settings.active_model = preset.entry_name.to_string();
@@ -830,6 +888,44 @@ mod tests {
         let ollama = &presets[12];
         assert_eq!(ollama.default_model, "qwen3-coder:30b");
         assert_eq!(ollama.available_models.len(), 3);
+    }
+
+    #[test]
+    fn preset_names_resolve() {
+        assert_eq!(ProviderPreset::find("kimi").unwrap().entry_name, "kimi-cn");
+        assert_eq!(ProviderPreset::find("Kimi-Global").unwrap().entry_name, "kimi-global");
+        assert_eq!(ProviderPreset::find("claude").unwrap().entry_name, "anthropic");
+        assert_eq!(ProviderPreset::find("xiaomi").unwrap().entry_name, "xiaomi-cn");
+        assert!(ProviderPreset::find("custom").is_none());
+        assert!(ProviderPreset::find("nope").is_none());
+        let choices = ProviderPreset::cli_choices();
+        assert!(choices.contains(&"minimax") && choices.contains(&"zhipu-cn"));
+        // Every name points at exactly one preset.
+        let mut seen = std::collections::HashSet::new();
+        for c in &choices {
+            assert!(seen.insert(*c), "{c} is listed twice");
+        }
+    }
+
+    #[test]
+    fn presets_are_consistent() {
+        for p in ProviderPreset::all() {
+            if p.entry_name == "custom" {
+                continue;
+            }
+            assert_eq!(p.available_models.first(), Some(&p.default_model), "{}", p.name);
+            if let Some(fast) = p.fast_model {
+                assert!(p.available_models.contains(&fast), "{}", p.name);
+            }
+            assert!(p.max_tokens > 0, "{}", p.name);
+            // No preset sends a temperature: the providers' defaults apply.
+            assert_eq!(p.temperature, None, "{}", p.name);
+        }
+        let entries = ProviderPreset::default_entries();
+        assert_eq!(entries.len(), ProviderPreset::all().len() - 1);
+        let kimi = entries.iter().find(|e| e.name == "kimi-global").unwrap();
+        assert_eq!(kimi.api_base, "https://api.kimi.ai/coding/v1");
+        assert_eq!(kimi.extra_headers.as_ref().unwrap()["X-Title"], "Rusty");
     }
 
     #[test]
