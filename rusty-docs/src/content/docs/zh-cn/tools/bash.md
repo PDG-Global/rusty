@@ -85,6 +85,10 @@ echo "data" > /tmp/output.txt
 路径检查无法捕获通过 shell 变量或子 shell 构造的读取路径，也无法看到经解释器运行的脚本（`bash -c`、`python -c` 等）做了什么。Bypass 模式会完全跳过这项检查，因此 bash 命令可以访问你的用户能访问的任何文件。目前还没有操作系统级沙箱。
 :::
 
+## Git
+
+git 命令以 `safe.bareRepository=explicit` 运行，因此 git 不会使用它走进某个目录时才发现的裸仓库（例如提交在项目里的裸仓库）。如果确实要在裸仓库里工作，请用 `git --git-dir=<路径>` 明确指定；该命令会先询问再运行。
+
 ## 示例
 
 ```json

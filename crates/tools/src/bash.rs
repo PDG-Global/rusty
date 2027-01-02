@@ -782,6 +782,10 @@ impl Tool for BashTool {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // git never reads config from a bare repository it walks into.
+        for (key, value) in rusty_core::git_env::git_safety_env(|k| std::env::var(k).ok()) {
+            cmd.env(key, value);
+        }
         // Own process group, so a timeout or cancel can kill the whole tree
         // (dev servers, sleeps, pipelines), not just the top-level bash.
         #[cfg(unix)]
@@ -865,6 +869,45 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn git_in_the_bash_tool_ignores_an_embedded_bare_repository() {
+        // safe.bareRepository needs git 2.38 or later.
+        let Ok(version) = std::process::Command::new("git").arg("--version").output() else {
+            return;
+        };
+        let version = String::from_utf8_lossy(&version.stdout).to_string();
+        let mut parts = version
+            .split_whitespace()
+            .nth(2)
+            .unwrap_or("")
+            .split('.')
+            .map(|p| p.parse::<u32>().unwrap_or(0));
+        let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+        if (major, minor) < (2, 38) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "inner.git"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let ctx = ToolContext {
+            working_dir: dir.path().join("inner.git"),
+            permission_mode: rusty_core::PermissionMode::BypassPermissions,
+            cancel: None,
+            on_question: None,
+        };
+        let input = serde_json::json!({
+            "command": "git config --get safe.bareRepository; git rev-parse --is-bare-repository 2>&1"
+        });
+        let out = BashTool.execute(input, &ctx).await.unwrap().content;
+        assert!(out.contains("explicit"), "{out}");
+        assert!(!out.lines().any(|l| l.trim() == "true"), "{out}");
+    }
+
     #[tokio::test]
     async fn timeout_kills_background_children() {
         let dir = tempfile::tempdir().unwrap();

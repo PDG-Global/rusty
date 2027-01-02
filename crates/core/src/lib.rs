@@ -8,6 +8,7 @@ pub mod cost;
 pub mod credentials;
 pub mod error;
 pub mod escape;
+pub mod git_env;
 pub mod history;
 pub mod memory;
 pub mod permissions;
