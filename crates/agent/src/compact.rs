@@ -882,6 +882,16 @@ pub async fn render_rebuild_context(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn rebuild_context_starts_with_the_shared_prefix() {
+        // Session lists skip this message by its prefix; keep them in step.
+        let text = render_rebuild_context(None, None, &[]).await;
+        assert!(
+            text.starts_with(rusty_core::history::COMPACTION_SUMMARY_PREFIX),
+            "{text}"
+        );
+    }
+
     // ── find_clean_split / truncate_str ──────────────────────────────
 
     fn tool_result_msg() -> Message {

@@ -12,6 +12,53 @@ use rusty_core::{ModelEntry, ProviderType, Message, RustyError, ToolDefinition, 
 use std::pin::Pin;
 use std::sync::Arc;
 
+/// Turn a failed request into an error that says what went wrong in plain
+/// words. reqwest's own text ("error sending request for url (...)") hides
+/// the cause, such as a refused connection or an unknown host, in its
+/// source chain.
+pub(crate) fn request_error(e: reqwest::Error) -> RustyError {
+    RustyError::Http(describe_request_error(&e))
+}
+
+fn describe_request_error(e: &reqwest::Error) -> String {
+    // scheme://host, with the port only when it isn't the default.
+    let host = e
+        .url()
+        .and_then(|u| {
+            let h = u.host_str()?;
+            Some(match u.port() {
+                Some(p) => format!("{}://{h}:{p}", u.scheme()),
+                None => format!("{}://{h}", u.scheme()),
+            })
+        })
+        .map(|h| rusty_core::escape::visible_text(&h))
+        .unwrap_or_else(|| "the server".to_string());
+    // The innermost cause, e.g. "Connection refused (os error 61)".
+    let mut chain: Vec<String> = Vec::new();
+    let mut src: Option<&dyn std::error::Error> = std::error::Error::source(e);
+    while let Some(s) = src {
+        chain.push(s.to_string());
+        src = s.source();
+    }
+    let all = chain.join(": ").to_ascii_lowercase();
+    let root = chain.last().cloned().unwrap_or_else(|| e.to_string());
+    if e.is_timeout() {
+        format!("{host} didn't answer in time. Check that it's up, or try again.")
+    } else if all.contains("connection refused") {
+        format!("Couldn't connect to {host}: nothing is listening there. Is the server running, and is the address right?")
+    } else if all.contains("dns error") || all.contains("failed to lookup address") || all.contains("nodename nor servname") || all.contains("name or service not known") {
+        format!("Couldn't find {host}. Check the API address in /settings.")
+    } else if all.contains("certificate") || all.contains("tls") || all.contains("ssl") {
+        format!("Couldn't make a secure connection to {host}: {root}")
+    } else if e.is_connect() {
+        format!("Couldn't connect to {host}: {root}")
+    } else if e.is_decode() || e.is_body() {
+        format!("{host} sent a reply Rusty couldn't read: {root}")
+    } else {
+        format!("The request to {host} failed: {root}")
+    }
+}
+
 pub use anthropic::AnthropicProvider;
 pub use fallback::FallbackProvider;
 pub use openai::OpenAiProvider;
@@ -120,4 +167,43 @@ pub fn create_provider_from_entry(
 ) -> Result<Arc<dyn LlmProvider>, RustyError> {
     let config = ProviderConfig::from_model_entry(entry, api_key);
     create_provider(entry.provider, config)
+}
+
+#[cfg(test)]
+mod request_error_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn refused_connection_says_nothing_is_listening() {
+        // Bind then drop, so the port is free and connecting is refused.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let e = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .send()
+            .await
+            .unwrap_err();
+        let msg = request_error(e).to_string();
+        assert!(msg.starts_with(&format!("Couldn't connect to http://127.0.0.1:{port}")), "{msg}");
+        assert!(msg.contains("nothing is listening"), "{msg}");
+        assert!(!msg.contains("error sending request"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn unknown_host_says_check_the_address() {
+        let e = reqwest::Client::new()
+            .get("http://no-such-host.invalid/v1")
+            .send()
+            .await
+            .unwrap_err();
+        let msg = request_error(e).to_string();
+        assert!(
+            msg.starts_with("Couldn't find http://no-such-host.invalid.")
+                || msg.starts_with("Couldn't connect to http://no-such-host.invalid:"),
+            "{msg}"
+        );
+    }
 }

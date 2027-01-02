@@ -138,12 +138,12 @@ impl LlmProvider for OpenAiProvider {
                     .body(body.clone())
                     .send()
                     .await
-                    .map_err(|e| RustyError::Http(e.to_string()))?
+                    .map_err(crate::request_error)?
                     .error_for_status()
                     .map_err(status_to_error)?
                     .json::<OaiResponse>()
                     .await
-                    .map_err(|e| RustyError::Http(e.to_string()))
+                    .map_err(crate::request_error)
             })
             .await?;
 
@@ -206,7 +206,7 @@ impl LlmProvider for OpenAiProvider {
                     .body(body.clone())
                     .send()
                     .await
-                    .map_err(|e| RustyError::Http(e.to_string()))?;
+                    .map_err(crate::request_error)?;
 
                 let status = resp.status();
                 if status.as_u16() == 429 {
@@ -252,7 +252,7 @@ impl LlmProvider for OpenAiProvider {
                             }
                             Some(Err(e)) => {
                                 return Some((
-                                    Err(RustyError::Http(e.to_string())),
+                                    Err(crate::request_error(e)),
                                     (stream, line_buf, state, pending),
                                 ));
                             }

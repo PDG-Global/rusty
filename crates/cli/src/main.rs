@@ -355,19 +355,7 @@ async fn main() -> Result<()> {
             println!("Saved sessions:");
             for s in &sessions {
                 let msg_count = s.messages.len();
-                let preview = s
-                    .messages
-                    .last()
-                    .map(|m| {
-                        let text = m.get_all_text();
-                        if text.len() > 60 {
-                            let safe = text.floor_char_boundary(60);
-                            format!("{}...", &text[..safe])
-                        } else {
-                            text
-                        }
-                    })
-                    .unwrap_or_default();
+                let preview = s.title(60);
                 println!(
                     "  {} | {} msgs | {} | {}",
                     &s.id[..8],
@@ -894,10 +882,10 @@ async fn run_headless_stdin(
         if line.starts_with('/') {
             match rusty_tui::app::SlashCommand::parse(line) {
                 Some(rusty_tui::app::SlashCommand::Help) => {
-                    println!("Available commands:");
-                    for (cmd, desc) in rusty_tui::app::SlashCommand::all_descriptions() {
-                        println!("  {:12} {}", cmd, desc);
-                    }
+                    println!(
+                        "{}",
+                        rusty_tui::app::SlashCommand::help_text(false).replace("**", "")
+                    );
                     continue;
                 }
                 Some(rusty_tui::app::SlashCommand::Quit) => break,
@@ -908,11 +896,12 @@ async fn run_headless_stdin(
                     } else {
                         for s in &sessions {
                             println!(
-                                "  {} | {} msgs | {} | {}",
+                                "  {} | {} msgs | {} | {} | {}",
                                 &s.id[..8],
                                 s.messages.len(),
                                 s.model,
-                                s.updated_at.format("%Y-%m-%d %H:%M")
+                                s.updated_at.format("%Y-%m-%d %H:%M"),
+                                s.title(60)
                             );
                         }
                     }
@@ -2395,12 +2384,7 @@ async fn handle_slash_command(
 ) {
     match cmd {
         rusty_tui::app::SlashCommand::Help => {
-            let mut help = String::from("Available commands:\n");
-            for (cmd, desc) in rusty_tui::app::SlashCommand::all_descriptions() {
-                help.push_str(&format!("  {:12} {}\n", cmd, desc));
-            }
-            help.push_str("\nTab completes partial slash commands.");
-            app.push_system(&help);
+            app.push_system(&rusty_tui::app::SlashCommand::help_text(true));
         }
         rusty_tui::app::SlashCommand::Init => {
             app.messages.push(rusty_tui::app::ChatMessage {
@@ -2430,7 +2414,7 @@ async fn handle_slash_command(
                     }
                 }
                 Err(e) => {
-                    app.push_system(&format!("Failed to load sessions: {e}"));
+                    app.push_error(&format!("Failed to load sessions: {e}"));
                 }
             }
             app.needs_redraw = true;
@@ -2473,7 +2457,7 @@ async fn handle_slash_command(
                     }
                 }
                 Err(e) => {
-                    app.push_system(&format!("Failed to load sessions: {e}"));
+                    app.push_error(&format!("Failed to load sessions: {e}"));
                 }
             }
         }
@@ -2500,17 +2484,13 @@ async fn handle_slash_command(
             // Find the last assistant message
             let last_response = app.messages.iter().rev().find(|m| m.role == rusty_tui::app::MessageRole::Assistant);
             match last_response {
-                Some(msg) => {
-                    match arboard::Clipboard::new() {
-                        Ok(mut clipboard) => {
-                            match clipboard.set_text(&msg.content) {
-                                Ok(_) => app.push_system("Copied last response to clipboard."),
-                                Err(e) => app.push_system(&format!("Failed to copy: {e}")),
-                            }
-                        }
-                        Err(e) => app.push_system(&format!("Clipboard unavailable: {e}")),
-                    }
-                }
+                Some(msg) => match arboard::Clipboard::new() {
+                    Ok(mut clipboard) => match clipboard.set_text(&msg.content) {
+                        Ok(_) => app.push_system("Copied last response to clipboard."),
+                        Err(e) => app.push_error(&format!("Failed to copy: {e}")),
+                    },
+                    Err(e) => app.push_error(&format!("Clipboard unavailable: {e}")),
+                },
                 None => app.push_system("No assistant response to copy."),
             }
             app.needs_redraw = true;
@@ -2556,7 +2536,7 @@ async fn handle_slash_command(
                                 "'{tool_key}' was not in the always-approve list."
                             ))
                         }
-                        Err(e) => app.push_system(&format!("Error: {e}")),
+                        Err(e) => app.push_error(&e.to_string()),
                     }
                 }
             } else if settings.allowed_tools.is_empty() {
@@ -2721,7 +2701,7 @@ async fn handle_session_picker_select(
             app.push_system(&format!("Session {} not found.", &session_id[..8]));
         }
         Err(e) => {
-            app.push_system(&format!("Failed to load session: {e}"));
+            app.push_error(&format!("Failed to load session: {e}"));
         }
     }
 

@@ -567,24 +567,95 @@ impl SlashCommand {
         }
     }
 
-    pub fn all_descriptions() -> Vec<(&'static str, &'static str)> {
+    /// Every command with a one-line description, grouped for /help.
+    pub fn help_sections() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
         vec![
-            ("/help", "Show this help message"),
-            ("/init", "Generate AGENTS.md for the current codebase"),
-            ("/resume", "Open session picker to resume a previous session"),
-            ("/sessions", "List saved sessions"),
-            ("/compact", "Force compaction of conversation history"),
-            ("/clear", "Clear current conversation"),
-            ("/copy", "Copy last assistant response to clipboard"),
-            ("/model", "Show current model name"),
-            ("/rename", "Rename the current session"),
-            ("/permissions", "Manage always-approved tools list"),
-            ("/settings", "Open settings and model registry"),
-            ("/version", "Show current version and update status"),
-            ("/plan", "Switch to plan mode: investigate read-only, then approve a plan"),
-            ("/test", "Test connection to current model"),
-            ("/quit", "Exit rusty"),
+            (
+                "Conversation",
+                vec![
+                    ("/clear", "Start again with an empty conversation"),
+                    ("/compact", "Summarise older messages to free up room"),
+                    ("/copy", "Copy Rusty's last reply (/c)"),
+                    ("/init", "Write an AGENTS.md describing this project"),
+                ],
+            ),
+            (
+                "Sessions",
+                vec![
+                    ("/resume", "Pick up a saved session (/r)"),
+                    ("/sessions", "List saved sessions (/s)"),
+                    ("/rename", "Name this session: /rename <name>"),
+                ],
+            ),
+            (
+                "Model",
+                vec![
+                    ("/model", "Show the model in use (/m)"),
+                    ("/settings", "Models, keys and general settings"),
+                    ("/test", "Check that the model answers"),
+                    (
+                        "/version",
+                        "Show the version and whether an update is out (/v)",
+                    ),
+                ],
+            ),
+            (
+                "Permissions",
+                vec![
+                    (
+                        "/plan",
+                        "Look around read-only, then approve a plan: /plan [task]",
+                    ),
+                    (
+                        "/permissions",
+                        "List or remove always-allowed commands (/perms)",
+                    ),
+                ],
+            ),
+            (
+                "Other",
+                vec![
+                    ("/help", "Show this list (/h)"),
+                    ("/quit", "Save the session and exit (/q)"),
+                ],
+            ),
         ]
+    }
+
+    pub fn all_descriptions() -> Vec<(&'static str, &'static str)> {
+        Self::help_sections()
+            .into_iter()
+            .flat_map(|(_, cmds)| cmds)
+            .collect()
+    }
+
+    /// The /help text: commands by group, then, in the TUI, the keys.
+    pub fn help_text(with_keys: bool) -> String {
+        let mut out = String::new();
+        for (i, (section, cmds)) in Self::help_sections().into_iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&format!("**{section}**\n"));
+            for (cmd, desc) in cmds {
+                out.push_str(&format!("  {cmd:<13} {desc}\n"));
+            }
+        }
+        if with_keys {
+            out.push_str("\n**Keys**\n");
+            for (key, what) in [
+                ("tab", "Complete a command"),
+                ("shift+tab", "Switch mode: ask first, accept edits, plan"),
+                ("esc", "Stop Rusty's reply"),
+                ("ctrl+o", "Show thinking"),
+                ("ctrl+e", "Expand the last tool result"),
+                ("pgup/pgdn", "Scroll"),
+                ("ctrl+c", "Quit (press twice)"),
+            ] {
+                out.push_str(&format!("  {key:<13} {what}\n"));
+            }
+        }
+        out.trim_end().to_string()
     }
 }
 
@@ -749,7 +820,8 @@ pub struct SessionEntry {
     pub preview: String,
     pub message_count: usize,
     pub model: String,
-    pub updated_at: String,
+    /// When it was last saved, in words ("3 h ago").
+    pub updated: String,
 }
 
 impl SessionPickerState {
@@ -757,26 +829,14 @@ impl SessionPickerState {
         let entries: Vec<SessionEntry> = sessions
             .iter()
             .map(|s| {
-                let preview = s
-                    .messages
-                    .last()
-                    .map(|m| {
-                        let text = m.get_all_text();
-                        // Take first line, truncate to 60 chars
-                        let first_line = text.lines().next().unwrap_or(&text);
-                        if first_line.chars().count() > 60 {
-                            format!("{}...", first_line.chars().take(60).collect::<String>())
-                        } else {
-                            first_line.to_string()
-                        }
-                    })
-                    .unwrap_or_default();
+                // The session's name, or the first prompt the user typed.
+                let preview = s.title(60);
                 SessionEntry {
                     id: s.id.clone(),
                     preview,
                     message_count: s.messages.len(),
                     model: s.model.clone(),
-                    updated_at: s.updated_at.format("%Y-%m-%d %H:%M").to_string(),
+                    updated: s.updated_ago(),
                 }
             })
             .collect();
@@ -1626,7 +1686,10 @@ pub struct ChatMessage {
 pub enum MessageRole {
     User,
     Assistant,
+    /// A note from Rusty itself (mode changes, "session saved", help text).
     System,
+    /// Something that went wrong: a failed request, a file that couldn't load.
+    Error,
 }
 
 #[derive(Default)]
@@ -3009,8 +3072,9 @@ impl AppState {
     }
 
     pub fn push_error(&mut self, msg: &str) {
-        // Flush any partial streaming content as an assistant message before the error
-        if !self.streaming_text.is_empty() {
+        // Flush any partial streaming content as an assistant message before
+        // the error; the "..." shown while waiting isn't content.
+        if !self.streaming_text.is_empty() && self.streaming_text != "..." {
             let tool_blocks = std::mem::take(&mut self.streaming_tool_blocks);
             self.messages.push(ChatMessage {
                 role: MessageRole::Assistant,
@@ -3026,8 +3090,8 @@ impl AppState {
         }
 
         self.messages.push(ChatMessage {
-            role: MessageRole::System,
-            content: format!("Error: {msg}"),
+            role: MessageRole::Error,
+            content: msg.to_string(),
             tool_blocks: vec![],
             footer: None,
         });
@@ -3607,6 +3671,24 @@ fn rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_error_before_any_reply_leaves_no_placeholder() {
+        use super::*;
+        let mut s = AppState {
+            streaming_text: "...".into(),
+            ..Default::default()
+        };
+        s.push_error("Couldn't connect");
+        assert_eq!(s.messages.len(), 1);
+        assert_eq!(s.messages[0].role, MessageRole::Error);
+
+        // Text that did arrive is kept above the error.
+        s.streaming_text = "Half a reply".into();
+        s.push_error("Stream ended");
+        assert_eq!(s.messages[1].content, "Half a reply");
+        assert_eq!(s.messages[2].role, MessageRole::Error);
+    }
+
     #[test]
     fn ctrl_t_expands_and_collapses_all_tool_output() {
         use super::*;
