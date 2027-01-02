@@ -2103,6 +2103,9 @@ async fn tui_main_loop(
                             && app.file_picker.is_none()
                             && !app.key_now_is_paste_burst()
                         {
+                            if !app.is_streaming {
+                                app.accept_autocomplete();
+                            }
                             let input = app.input.clone();
                             app.input_suggestion = None;
 

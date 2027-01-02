@@ -452,7 +452,7 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         let count = app.thinking_text.lines().count();
         if app.thinking_expanded && !app.thinking_text.is_empty() {
             lines.push(Line::from(Span::styled(
-                format!("  thinking... ({} lines, ctrl+o to collapse)", count),
+                format!("  thinking... ({}, ctrl+o to collapse)", crate::app::lines_label(count)),
                 think_style,
             )));
             for line in app.thinking_text.lines() {
@@ -468,7 +468,7 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
             }
         } else {
             let label = if count > 0 {
-                format!("  thinking... ({} lines, ctrl+o to expand)", count)
+                format!("  thinking... ({}, ctrl+o to expand)", crate::app::lines_label(count))
             } else {
                 "  thinking...".to_string()
             };
@@ -480,8 +480,8 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         if app.thinking_expanded && !app.saved_thinking.is_empty() {
             lines.push(Line::from(Span::styled(
                 format!(
-                    "  thought ({} lines, ctrl+o to collapse)",
-                    app.thinking_line_count
+                    "  thought ({}, ctrl+o to collapse)",
+                    crate::app::lines_label(app.thinking_line_count)
                 ),
                 think_style,
             )));
@@ -494,8 +494,8 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         } else {
             lines.push(Line::from(Span::styled(
                 format!(
-                    "  thought ({} lines, ctrl+o to expand)",
-                    app.thinking_line_count
+                    "  thought ({}, ctrl+o to expand)",
+                    crate::app::lines_label(app.thinking_line_count)
                 ),
                 think_style,
             )));
