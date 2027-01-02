@@ -395,10 +395,14 @@ impl Config {
         resolve_context_window(self.context_window, &self.model)
     }
 
+    /// The settings/credentials directory: `RUSTY_HOME` when set to a
+    /// non-empty value, else `~/.rusty`. This is the single choke point —
+    /// every settings, credentials and session path derives from it, so a
+    /// host that launches Rusty with its own `RUSTY_HOME` gets a fully
+    /// isolated store (a session saved by one `RUSTY_HOME` is invisible to
+    /// another).
     pub fn config_dir() -> PathBuf {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".rusty")
+        config_dir_from(|k| std::env::var_os(k))
     }
 
     pub fn settings_path() -> PathBuf {
@@ -453,6 +457,63 @@ impl Config {
             .or_else(|| self.thinking_budget.map(budget_to_level))
             .unwrap_or(ThinkingLevel::Normal)
     }
+}
+
+/// The pure form of [`Config::config_dir`]: `RUSTY_HOME` when the lookup
+/// returns a non-empty value, else `~/.rusty`. Split out so tests drive
+/// the environment without touching the process's own.
+pub fn config_dir_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    if let Some(home) = get("RUSTY_HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".rusty")
+}
+
+/// Startup guard for a host-set `RUSTY_HOME`: the directory holds the API
+/// key and the permanent allowlist, so it must not live inside a directory
+/// the agent writes to (the working directory or a sandbox write root).
+/// Both sides are canonicalised, so a symlink cannot hide the containment;
+/// a root that does not exist yet is judged on its deepest existing
+/// ancestor plus its literal tail. Only an explicitly set `RUSTY_HOME` is
+/// checked: the default `~/.rusty` keeps today's behaviour for people who
+/// run Rusty from their home directory.
+///
+/// Returns the root the home directory sits inside, if any.
+pub fn home_isolation_violation(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+    write_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let raw = get("RUSTY_HOME").filter(|h| !h.is_empty())?;
+    let home = crate::sandbox::canon_deep(Path::new(&raw));
+    write_roots
+        .iter()
+        .map(|r| crate::sandbox::canon_deep(r))
+        .find(|root| home.starts_with(root))
+}
+
+/// A session id becomes part of a filesystem path
+/// (`RUSTY_HOME/sessions/<project_hash>/<id>…`), so it must never carry a
+/// separator, a `..`, or anything else outside `[A-Za-z0-9_-]{1,128}`.
+pub fn validate_session_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 128 {
+        return Err(format!(
+            "invalid session id: must be 1 to 128 characters of [A-Za-z0-9_-], got {} characters",
+            id.len()
+        ));
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(
+            "invalid session id: only [A-Za-z0-9_-] is allowed (it becomes part of a path)".into(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1046,6 +1107,107 @@ mod tests {
     fn memory_dir_contains_memory() {
         let path = Config::memory_dir();
         assert_eq!(path.file_name().unwrap().to_str().unwrap(), "memory");
+    }
+
+    // ── RUSTY_HOME choke point ──────────────────────────────────────
+
+    #[test]
+    fn config_dir_honours_rusty_home() {
+        use std::ffi::OsString;
+        let env = |v: &str| -> Option<OsString> { Some(OsString::from(v)) };
+        assert_eq!(
+            config_dir_from(|k| if k == "RUSTY_HOME" {
+                env("/host/home")
+            } else {
+                None
+            }),
+            std::path::PathBuf::from("/host/home")
+        );
+        // an empty RUSTY_HOME is not a setting
+        assert_eq!(
+            config_dir_from(|k| if k == "RUSTY_HOME" {
+                Some(OsString::new())
+            } else {
+                None
+            }),
+            dirs::home_dir().unwrap().join(".rusty")
+        );
+        // unset falls back to ~/.rusty
+        assert_eq!(
+            config_dir_from(|_| None),
+            dirs::home_dir().unwrap().join(".rusty")
+        );
+    }
+
+    #[test]
+    fn home_isolation_refuses_a_home_inside_a_write_root() {
+        use std::ffi::OsString;
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir(work.join("state")).unwrap();
+        let roots = vec![work.clone()];
+        let get = |v: &str| -> Option<OsString> {
+            if v == "RUSTY_HOME" {
+                Some(OsString::from(work.join("state").as_os_str()))
+            } else {
+                None
+            }
+        };
+        // inside the working directory: refused
+        assert!(home_isolation_violation(get, &roots).is_some());
+        // a symlink cannot hide the containment
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(work.join("state"), &link).unwrap();
+        let get_link = |v: &str| -> Option<OsString> {
+            if v == "RUSTY_HOME" {
+                Some(OsString::from(link.as_os_str()))
+            } else {
+                None
+            }
+        };
+        assert!(home_isolation_violation(get_link, &roots).is_some());
+        // outside every root: fine
+        let get_out = |v: &str| -> Option<OsString> {
+            if v == "RUSTY_HOME" {
+                Some(OsString::from(outside.join("state").as_os_str()))
+            } else {
+                None
+            }
+        };
+        assert!(home_isolation_violation(get_out, &roots).is_none());
+        // unset: no check, today's behaviour for the default ~/.rusty
+        assert!(home_isolation_violation(|_| None, &roots).is_none());
+    }
+
+    // ── session id validation ───────────────────────────────────────
+
+    #[test]
+    fn session_id_accepts_path_safe_names() {
+        for id in ["abc", "A-1_b", "x".repeat(128).as_str(), "0"] {
+            assert!(validate_session_id(id).is_ok(), "{id}");
+        }
+    }
+
+    #[test]
+    fn session_id_refuses_path_escapes_and_extras() {
+        for id in [
+            "",
+            "x".repeat(129).as_str(),
+            "../x",
+            "a/b",
+            "a\\b",
+            "/abs",
+            "..",
+            ".",
+            "a b",
+            "é",
+            "a.b",
+        ] {
+            assert!(validate_session_id(id).is_err(), "{id} must be refused");
+        }
     }
 
     // ── Settings::is_tool_allowed ────────────────────────────────────

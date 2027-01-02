@@ -74,6 +74,19 @@ struct Args {
     #[arg(long)]
     resume: Option<String>,
 
+    /// Start a new session under a host-chosen ID (1-128 chars of
+    /// [A-Za-z0-9_-]); loads it for this project if it already exists,
+    /// otherwise starts fresh. Mutually exclusive with --resume.
+    #[arg(long, conflicts_with = "resume")]
+    session_id: Option<String>,
+
+    /// How the approval prompts answer: `default` asks (a host, in
+    /// stream-json mode), `yolo` skips the prompt tier — plan mode,
+    /// protected-path refusals, rule denies and the OS sandbox still
+    /// apply. Yolo requires OS sandbox enforcement.
+    #[arg(long, value_enum, default_value = "default")]
+    approval_mode: ApprovalModeArg,
+
     /// List saved sessions
     #[arg(long)]
     list_sessions: bool,
@@ -117,6 +130,22 @@ struct Args {
 
 /// Maximum output tokens for background (fast model) requests.
 const FAST_MODEL_MAX_TOKENS: u32 = 4096;
+
+/// The directories a sandboxed command can write: the working directory
+/// (the workspace root), the host temp directory and a host-set
+/// `CARGO_TARGET_DIR`. `RUSTY_HOME` must not live inside any of them.
+fn sandbox_write_roots(working_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![working_dir.to_path_buf()];
+    roots.push(
+        std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir),
+    );
+    if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
+        roots.push(PathBuf::from(target));
+    }
+    roots
+}
 
 /// Build the fast provider used for background work. Returns `None` when no fast
 /// model is set, it matches the main model, or the provider cannot be created.
@@ -178,6 +207,21 @@ enum PermissionModeArg {
     AcceptEdits,
     Bypass,
     Plan,
+}
+
+#[derive(clap::ValueEnum, Clone, Debug)]
+enum ApprovalModeArg {
+    Default,
+    Yolo,
+}
+
+impl From<ApprovalModeArg> for rusty_core::permissions::ApprovalMode {
+    fn from(arg: ApprovalModeArg) -> Self {
+        match arg {
+            ApprovalModeArg::Default => rusty_core::permissions::ApprovalMode::Default,
+            ApprovalModeArg::Yolo => rusty_core::permissions::ApprovalMode::Yolo,
+        }
+    }
 }
 
 #[derive(clap::ValueEnum, Clone, Debug)]
@@ -496,6 +540,46 @@ async fn main() -> Result<()> {
              commands run with the environment allowlist and static checks only."
         );
     }
+    // Approval mode: yolo replaces the approval prompts, so it is only sound
+    // where the OS sandbox still contains commands, and never alongside a
+    // full bypass (which opts out of containment entirely).
+    let approval_mode: rusty_core::permissions::ApprovalMode = args.approval_mode.into();
+    if approval_mode == rusty_core::permissions::ApprovalMode::Yolo {
+        if config.permission_mode == PermissionMode::BypassPermissions {
+            return Err(anyhow::anyhow!(
+                "--approval-mode yolo cannot be combined with --permissions bypass"
+            ));
+        }
+        if !rusty_core::sandbox::enforcement_available() {
+            return Err(anyhow::anyhow!(
+                "--approval-mode yolo requires OS sandbox enforcement, \
+                 which is not available on this platform yet"
+            ));
+        }
+    }
+    // Host-chosen session ids become path segments; refuse anything else
+    // before it can reach the filesystem.
+    for (flag, id) in [
+        ("--resume", args.resume.as_deref()),
+        ("--session-id", args.session_id.as_deref()),
+    ] {
+        if let Some(id) = id {
+            rusty_core::validate_session_id(id).map_err(|e| anyhow::anyhow!("{flag}: {e}"))?;
+        }
+    }
+    // A host-set RUSTY_HOME holds the API key and the permanent allowlist;
+    // it must not sit inside anything the agent writes to. Checked against
+    // the canonicalised paths, so a symlink cannot hide the containment.
+    if let Some(root) = rusty_core::home_isolation_violation(
+        |k| std::env::var_os(k),
+        &sandbox_write_roots(&working_dir),
+    ) {
+        return Err(anyhow::anyhow!(
+            "refusing to start: RUSTY_HOME is inside {}, which the agent writes to. \
+             Point RUSTY_HOME at a directory outside the workspace and the temp/toolchain roots.",
+            root.display()
+        ));
+    }
     // Where requests go: --api-base, else the active entry, else (with no
     // entry) --preset, the legacy base or OPENAI_BASE_URL. There is no
     // built-in default, so a key never goes to a provider nobody chose.
@@ -644,8 +728,13 @@ async fn main() -> Result<()> {
     };
 
     // Generate session ID early so NoteTool and TaskRegistry can use it.
-    // For resumed sessions this comes from --resume; for new sessions we pre-generate it.
-    let session_id = args.resume.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    // --resume or --session-id supplies the id (validated at startup, and
+    // loaded below if it already exists); otherwise we pre-generate one.
+    let session_id = args
+        .resume
+        .clone()
+        .or_else(|| args.session_id.clone())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
     // Create task registry (SQLite-backed, shared between TodoWriteTool and Agent)
     let task_registry = Arc::new(
@@ -702,7 +791,9 @@ async fn main() -> Result<()> {
 
     // Load or create session
     let checkpoint_path = rusty_core::ConversationSession::checkpoint_path(&sessions_dir, &session_id);
-    let mut agent = if args.resume.is_some() {
+    // --resume must load an existing session; --session-id is idempotent —
+    // load it if it exists for this project, start fresh otherwise.
+    let mut agent = if args.resume.is_some() || args.session_id.is_some() {
         if let Some(session) = rusty_core::ConversationSession::load(&sessions_dir, &session_id).await? {
             info!("Resumed session: {}", session.id);
             let mut a = Agent::new(
@@ -738,6 +829,7 @@ async fn main() -> Result<()> {
     };
     agent.set_fast_provider(fast_provider);
     agent.set_permission_mode(config.permission_mode);
+    agent.set_approval_mode(approval_mode);
     agent.set_task_registry(task_registry.clone(), session_id.clone());
     agent.set_notes_path(notes_path);
     agent.set_checkpoint_path(checkpoint_path);

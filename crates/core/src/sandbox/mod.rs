@@ -289,9 +289,17 @@ pub fn enforcement_available() -> bool {
 }
 
 /// Directories a sandboxed command must never be placed in or granted,
-/// even through a symlink: they hold credentials and agent state.
-fn sensitive_home_dirs(home: &Path) -> [PathBuf; 3] {
-    [home.join(".ssh"), home.join(".config"), home.join(".rusty")]
+/// even through a symlink: they hold credentials and agent state. The
+/// resolved settings directory comes from [`crate::config::config_dir`]:
+/// a host-set `RUSTY_HOME` moves the credentials, and the refusal must
+/// move with them.
+fn sensitive_home_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![home.join(".ssh"), home.join(".config"), home.join(".rusty")];
+    let config = crate::config::config_dir_from(|k| std::env::var_os(k));
+    if !dirs.contains(&config) {
+        dirs.push(config);
+    }
+    dirs
 }
 
 /// The first symlink along `named` that sits at or inside a write root,
@@ -596,7 +604,7 @@ fn expand_home(p: String, home: Option<&Path>) -> PathBuf {
 /// and append the missing tail unchanged, normalised (a `..` in the tail
 /// after a missing component resolves textually — the name claims no
 /// more than that, and anything else fails ENOENT anyway).
-fn canon_deep(p: &Path) -> PathBuf {
+pub(crate) fn canon_deep(p: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(p) {
         return c;
     }
