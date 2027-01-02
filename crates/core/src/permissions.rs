@@ -1,7 +1,6 @@
 // Copyright (C) 2026 PDG Global Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -398,18 +397,9 @@ fn classify_single_command(cmd: &str) -> BashClassification {
         | "xxd" | "md5sum" | "sha256sum" => {
             return BashClassification::ReadOnly;
         }
-        // sed: read-only unless -i (in-place edit) or w (write to file)
-        "sed" => {
-            if parts.iter().any(|a| *a == "-i" || a.starts_with("-i")) {
-                return BashClassification::Write;
-            }
-            let full = parts[1..].join(" ");
-            // sed 'w filename' writes pattern space to a file
-            if Regex::new(r"(?:^|[;\s|])w\s+\S").unwrap().is_match(&full) {
-                return BashClassification::Write;
-            }
-            return BashClassification::ReadOnly;
-        }
+        // sed: read-only only when every script is one we can read and it
+        // has no command that writes a file or runs one
+        "sed" => return classify_sed(&parts[1..]),
         // awk: read-only in typical usage; detect write patterns
         "awk" | "gawk" | "mawk" => {
             let full = parts[1..].join(" ");
@@ -540,6 +530,209 @@ fn classify_single_command(cmd: &str) -> BashClassification {
 
     // Default: anything we don't recognize is write
     BashClassification::Write
+}
+
+/// `sed` is read-only only when it edits nothing in place, reads no script
+/// file, and every script parses as commands that neither write a file (`w`,
+/// `W`, the `w` flag of `s`) nor run one (`e`, the `e` flag of `s`), nor read
+/// another file (`r`, `R`). Anything unclear asks.
+fn classify_sed(args: &[&str]) -> BashClassification {
+    let mut scripts: Vec<String> = Vec::new();
+    let mut saw_e = false;
+    let mut positional: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        let a_unq = a.trim_matches(|c| c == '\'' || c == '"');
+        if a == "--" {
+            break;
+        } else if let Some(long) = a.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or(long);
+            match name {
+                "in-place" | "file" => return BashClassification::Write,
+                // takes a value; skip it so it isn't read as the script
+                "line-length" if !long.contains('=') => i += 1,
+                "expression" => {
+                    saw_e = true;
+                    match long.split_once('=') {
+                        Some((_, v)) => scripts.push(v.to_string()),
+                        None => {
+                            i += 1;
+                            scripts.push(args.get(i).copied().unwrap_or("").to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if a_unq.starts_with('-') && a_unq.len() > 1 {
+            // A cluster of short options, e.g. -n, -nE, -ne 'script'.
+            let flags = &a_unq[1..];
+            for (k, c) in flags.char_indices() {
+                match c {
+                    // -i (GNU) / -I (BSD) edit in place; -f reads a script file
+                    'i' | 'I' | 'f' => return BashClassification::Write,
+                    // -l N: the next argument is its value, not the script
+                    'l' => {
+                        if flags[k + 1..].is_empty() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    'e' => {
+                        saw_e = true;
+                        let rest = &flags[k + 1..];
+                        if rest.is_empty() {
+                            i += 1;
+                            scripts.push(args.get(i).copied().unwrap_or("").to_string());
+                        } else {
+                            scripts.push(rest.to_string());
+                        }
+                        break;
+                    }
+                    // -n, -E, -r, -s, -u, -z: output and regex options
+                    _ => {}
+                }
+            }
+        } else if positional.is_none() {
+            positional = Some(a);
+        }
+        i += 1;
+    }
+    if !saw_e {
+        match positional {
+            Some(p) => scripts.push(p.to_string()),
+            None => return BashClassification::ReadOnly, // bare `sed`: usage error
+        }
+    }
+    for script in &scripts {
+        let script = strip_shell_quotes(script);
+        if !sed_script_is_read_only(&script) {
+            return BashClassification::Write;
+        }
+    }
+    BashClassification::ReadOnly
+}
+
+/// Remove one layer of matching single or double quotes.
+fn strip_shell_quotes(s: &str) -> String {
+    let b = s.as_bytes();
+    if b.len() >= 2 && (b[0] == b'\'' || b[0] == b'"') && b[b.len() - 1] == b[0] {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// A small sed script reader: true only if every command is understood and
+/// none writes a file, runs one or reads another file.
+fn sed_script_is_read_only(script: &str) -> bool {
+    let c: Vec<char> = script.chars().collect();
+    let n = c.len();
+    let mut i = 0;
+    // Skip a delimited section starting after the opening delimiter; returns
+    // the index just past the closing delimiter, or None if unterminated.
+    let skip_delimited = |mut j: usize, d: char| -> Option<usize> {
+        while j < n {
+            if c[j] == '\\' {
+                j += 2;
+                continue;
+            }
+            if c[j] == d {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        None
+    };
+    while i < n {
+        let ch = c[i];
+        // Separators, blocks, negation and address syntax
+        if ch.is_whitespace()
+            || matches!(ch, ';' | '{' | '}' | '!' | ',' | '$' | '~' | '+')
+            || ch.is_ascii_digit()
+        {
+            i += 1;
+            continue;
+        }
+        if ch == '/' {
+            match skip_delimited(i + 1, '/') {
+                Some(j) => {
+                    i = j;
+                    // regex address flags I / M
+                    while i < n && matches!(c[i], 'I' | 'M') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if ch == '\\' {
+            // \cREGEXc address
+            let Some(&d) = c.get(i + 1) else { return false };
+            match skip_delimited(i + 2, d) {
+                Some(j) => {
+                    i = j;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        match ch {
+            's' | 'y' => {
+                let Some(&d) = c.get(i + 1) else { return false };
+                if d == '\\' || d == '\n' {
+                    return false;
+                }
+                let Some(j) = skip_delimited(i + 2, d) else {
+                    return false;
+                };
+                let Some(j) = skip_delimited(j, d) else {
+                    return false;
+                };
+                i = j;
+                if ch == 's' {
+                    // Flags: only g, p, i, I, m, M and a number are read-only.
+                    while i < n
+                        && (matches!(c[i], 'g' | 'p' | 'i' | 'I' | 'm' | 'M')
+                            || c[i].is_ascii_digit())
+                    {
+                        i += 1;
+                    }
+                    if i < n && !(c[i].is_whitespace() || matches!(c[i], ';' | '}')) {
+                        return false; // e, w or anything unknown
+                    }
+                }
+            }
+            // a, i, c: text up to the end of the line
+            'a' | 'i' | 'c' => {
+                while i < n && c[i] != '\n' {
+                    i += 1;
+                }
+            }
+            // labels and branches: up to ; or the end of the line
+            ':' | 'b' | 't' | 'T' => {
+                i += 1;
+                while i < n && c[i] != '\n' && c[i] != ';' {
+                    i += 1;
+                }
+            }
+            // Commands that only touch the pattern/hold space or print
+            'p' | 'P' | 'd' | 'D' | 'n' | 'N' | 'g' | 'G' | 'h' | 'H' | 'x' | 'l' | 'q' | 'Q'
+            | '=' | 'z' | 'F' | '#' => {
+                if ch == '#' {
+                    while i < n && c[i] != '\n' {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            // e, w, W, r, R, v and anything unknown
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn classify_git_subcommand(args: &[&str]) -> BashClassification {
@@ -1142,6 +1335,47 @@ mod tests {
         assert_class(
             &["npx list", "npx ls", "npx cowsay"],
             BashClassification::Execute,
+        );
+    }
+
+    #[test]
+    fn sed_asks_unless_its_script_only_prints_or_edits_the_stream() {
+        assert_class(
+            &[
+                "sed -n 1,5p file.txt",
+                "sed 's/hello/bye/g' file.txt",
+                "sed -n '/error/p' log.txt",
+                "sed -e 's/a/b/' -e '3d' f",
+                "sed -nE 's,x,y,p' f",
+                "sed '1d' f",
+                "sed -n '/start/,/end/{p}' f",
+                "sed 'y/abc/xyz/' f",
+                "sed -l 5 p f",
+            ],
+            BashClassification::ReadOnly,
+        );
+        assert_class(
+            &[
+                "sed 'e touch x' f",
+                "sed e f",
+                "sed 's/a/b/e' f",
+                "sed 's/a/b/pe' f",
+                "sed -n '1W out' f",
+                "sed -n 1w out f",
+                "sed 's/a/b/w out' f",
+                "sed -i s/a/b/ f",
+                "sed -ni p f",
+                "sed -I '' s/a/b/ f",
+                "sed --in-place s/a/b/ f",
+                "sed -f script.sed f",
+                "sed --expression=e f",
+                "sed -ne e f",
+                "sed -l 5 e f",
+                "sed --line-length 5 e f",
+                "sed 'r other.txt' f",
+                "sed -e p -e 'e touch x' f",
+            ],
+            BashClassification::Write,
         );
     }
 
