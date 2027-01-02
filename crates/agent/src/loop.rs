@@ -1481,10 +1481,10 @@ impl Agent {
                             // Permission denied (already logged). Pass the reason on so the
                             // model knows what to do instead (e.g. call exit_plan_mode).
                             let content = match decision {
-                                PermissionDecision::Deny(reason) if !reason.is_empty() => {
-                                    format!("Permission denied: {reason}")
+                                PermissionDecision::Deny(reason) => {
+                                    rusty_core::permissions::denial_tool_result(reason)
                                 }
-                                _ => "Permission denied".to_string(),
+                                _ => rusty_core::permissions::denial_tool_result(""),
                             };
                             if let Some(cb) = on_tool {
                                 cb(&tc.name, ToolStatus::Error {
