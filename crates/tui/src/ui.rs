@@ -3389,7 +3389,9 @@ pub(crate) fn permission_panel(
     width: u16,
     working_dir: Option<&str>,
 ) -> PermissionPanel {
-    use rusty_core::permissions::{build_tool_description, classify_bash_command, BashClassification};
+    use rusty_core::permissions::{
+        build_tool_description, classify_bash_command, prompt_title_parts, BashClassification,
+    };
 
     let req = &prompt.request;
     let input: serde_json::Value =
@@ -3401,22 +3403,23 @@ pub(crate) fn permission_panel(
     let mut head: Vec<Line<'static>> = Vec::new();
     let mut body: Vec<Line<'static>> = Vec::new();
 
+    // Title from the shared source in core, so a host shows the same words.
+    head.push(match prompt_title_parts(&req.tool_name, &req.raw_input) {
+        (lead, Some(subject)) => Line::from(vec![
+            Span::styled(format!(" {lead} "), bold),
+            Span::styled(subject, accent),
+        ]),
+        (lead, None) => Line::from(Span::styled(format!(" {lead}"), bold)),
+    });
+
     match req.tool_name.as_str() {
         "file_edit" => {
-            head.push(Line::from(vec![
-                Span::styled(" Rusty wants to edit ", bold),
-                Span::styled(visible_text(&s("path")), accent),
-            ]));
             let mut rows: Vec<(char, String)> =
                 s("old_string").lines().map(|l| ('-', l.to_string())).collect();
             rows.extend(s("new_string").lines().map(|l| ('+', l.to_string())));
             preview_rows(&mut body, rows, width);
         }
         "file_write" => {
-            head.push(Line::from(vec![
-                Span::styled(" Rusty wants to write ", bold),
-                Span::styled(visible_text(&s("path")), accent),
-            ]));
             head.push(Line::from(Span::styled(
                 "    creates the file, or replaces it if it exists",
                 dim,
@@ -3424,7 +3427,6 @@ pub(crate) fn permission_panel(
             preview_rows(&mut body, s("content").lines().map(|l| ('+', l.to_string())).collect(), width);
         }
         "apply_patch" => {
-            head.push(Line::from(Span::styled(" Rusty wants to apply a patch", bold)));
             let rows = s("patch")
                 .lines()
                 .map(|l| match l.chars().next() {
@@ -3437,7 +3439,6 @@ pub(crate) fn permission_panel(
         }
         "bash" => {
             let cmd = s("command");
-            head.push(Line::from(Span::styled(" Rusty wants to run a command", bold)));
             let shade = Style::default().fg(Color::White).bg(Color::Rgb(30, 30, 30));
             let inner = (width as usize).saturating_sub(8);
             for l in cmd.split('\n') {
@@ -3462,10 +3463,6 @@ pub(crate) fn permission_panel(
             }
         }
         other => {
-            head.push(Line::from(vec![
-                Span::styled(" Rusty wants to use ", bold),
-                Span::styled(other.to_string(), accent),
-            ]));
             for chunk in chunk_chars(
                 &visible_text(&build_tool_description(other, &req.raw_input)),
                 (width as usize).saturating_sub(6),
@@ -3782,6 +3779,22 @@ mod permission_panel_tests {
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn prompt_titles_are_unchanged() {
+        let cases = [
+            ("bash", serde_json::json!({ "command": "cargo test" }), " Rusty wants to run a command"),
+            ("file_edit", serde_json::json!({ "path": "src/a.rs", "old_string": "a", "new_string": "b" }), " Rusty wants to edit src/a.rs"),
+            ("file_write", serde_json::json!({ "path": "b.txt", "content": "x" }), " Rusty wants to write b.txt"),
+            ("apply_patch", serde_json::json!({ "patch": "" }), " Rusty wants to apply a patch"),
+            ("web_fetch", serde_json::json!({ "url": "https://example.com" }), " Rusty wants to use web_fetch"),
+        ];
+        for (tool, args, want) in cases {
+            let p = prompt(tool, args);
+            let head = text(&permission_panel(&p, 80, None).head);
+            assert_eq!(head.lines().next().unwrap_or(""), want, "{tool}");
+        }
     }
 
     #[test]

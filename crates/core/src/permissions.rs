@@ -1133,6 +1133,96 @@ fn is_interpreter_c_form(cmd: &str) -> bool {
     false
 }
 
+// ── Approval prompt wording ─────────────────────────────────────────
+//
+// One source for the title and choices of an approval prompt, used by the
+// terminal and by a host that answers approvals over stream-json, so the
+// two never drift.
+
+/// One answer a host can give to an approval request. The terminal offers a
+/// fourth, "always", which saves a standing rule for every project and is
+/// never offered to a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalChoice {
+    #[serde(rename = "allow_once")]
+    Once,
+    #[serde(rename = "allow_session")]
+    Session,
+    #[serde(rename = "deny")]
+    Deny,
+}
+
+/// Label of the "yes, this once" choice.
+pub const APPROVE_ONCE_LABEL: &str = "Yes";
+/// Label of the "no" choice, which can carry what to do instead.
+pub const DENY_LABEL: &str = "No, tell Rusty what to do instead";
+
+/// What a tool's approvals are remembered as, for the choice labels.
+pub fn remembered_scope(tool_name: &str) -> String {
+    match tool_name {
+        "file_edit" => "file edits".to_string(),
+        "file_write" => "file writes".to_string(),
+        "apply_patch" => "patches".to_string(),
+        // Tool names can come from outside (MCP), so make them safe to show.
+        other => format!("the {} tool", crate::escape::visible_text(other)),
+    }
+}
+
+/// The prompt title in two parts: the words, and the thing they're about
+/// (a path or a tool name) if there is one, which the terminal highlights.
+/// The subject is made safe to show with `visible_text`.
+pub fn prompt_title_parts(tool_name: &str, raw_input: &str) -> (String, Option<String>) {
+    let input: serde_json::Value = serde_json::from_str(raw_input).unwrap_or_default();
+    let path = || crate::escape::visible_text(input["path"].as_str().unwrap_or(""));
+    match tool_name {
+        "file_edit" => ("Rusty wants to edit".to_string(), Some(path())),
+        "file_write" => ("Rusty wants to write".to_string(), Some(path())),
+        "apply_patch" => ("Rusty wants to apply a patch".to_string(), None),
+        "bash" => ("Rusty wants to run a command".to_string(), None),
+        other => (
+            "Rusty wants to use".to_string(),
+            Some(crate::escape::visible_text(other)),
+        ),
+    }
+}
+
+/// The prompt title as one line, e.g. "Rusty wants to run a command".
+pub fn prompt_title(tool_name: &str, raw_input: &str) -> String {
+    match prompt_title_parts(tool_name, raw_input) {
+        (lead, Some(subject)) => format!("{lead} {subject}"),
+        (lead, None) => lead,
+    }
+}
+
+/// The choices an approval prompt offers, in display order, with labels that
+/// say exactly what each covers. "Session" is offered only when the call can
+/// be remembered (`make_allow_key`): for bash that is the exact command, and
+/// commands it can't key get only yes or no.
+pub fn prompt_choices(tool_name: &str, raw_input: &str) -> Vec<(ApprovalChoice, String)> {
+    let mut choices = vec![(ApprovalChoice::Once, APPROVE_ONCE_LABEL.to_string())];
+    if make_allow_key(tool_name, raw_input).is_some() {
+        let label = if tool_name == "bash" {
+            "Yes, and don't ask again for this exact command until Rusty quits".to_string()
+        } else {
+            let scope = remembered_scope(tool_name);
+            format!("Yes, and don't ask again for {scope} until Rusty quits")
+        };
+        choices.push((ApprovalChoice::Session, label));
+    }
+    choices.push((ApprovalChoice::Deny, DENY_LABEL.to_string()));
+    choices
+}
+
+/// Label of the terminal-only "always" choice, shown after "session".
+pub fn always_label(tool_name: &str) -> String {
+    if tool_name == "bash" {
+        "Yes, and always allow exactly this command".to_string()
+    } else {
+        let scope = remembered_scope(tool_name);
+        format!("Yes, and always allow {scope}, in every project")
+    }
+}
+
 /// Create an allow key for the allowlist, or `None` when the tool call must
 /// never match a saved entry.
 ///
@@ -1436,6 +1526,97 @@ mod tests {
             classify_bash_command("npm install foo"),
             BashClassification::Write
         );
+    }
+
+    #[test]
+    fn prompt_titles_name_the_action() {
+        assert_eq!(
+            prompt_title("bash", r#"{"command":"ls"}"#),
+            "Rusty wants to run a command"
+        );
+        assert_eq!(
+            prompt_title("file_edit", r#"{"path":"src/a.rs"}"#),
+            "Rusty wants to edit src/a.rs"
+        );
+        assert_eq!(
+            prompt_title("file_write", r#"{"path":"b.txt"}"#),
+            "Rusty wants to write b.txt"
+        );
+        assert_eq!(
+            prompt_title("apply_patch", "{}"),
+            "Rusty wants to apply a patch"
+        );
+        assert_eq!(
+            prompt_title("web_fetch", "{}"),
+            "Rusty wants to use web_fetch"
+        );
+        assert_eq!(
+            prompt_title_parts("file_edit", r#"{"path":"a.rs"}"#),
+            ("Rusty wants to edit".to_string(), Some("a.rs".to_string()))
+        );
+        // A path can't smuggle terminal control characters into the title.
+        assert!(!prompt_title("file_write", "{\"path\":\"a\\u001b[2Jb\"}").contains('\u{1b}'));
+    }
+
+    #[test]
+    fn prompt_choices_keep_the_terminal_wording() {
+        use ApprovalChoice::*;
+        assert_eq!(
+            prompt_choices("bash", r#"{"command":"cargo fmt"}"#),
+            vec![
+                (Once, "Yes".to_string()),
+                (
+                    Session,
+                    "Yes, and don't ask again for this exact command until Rusty quits".to_string()
+                ),
+                (Deny, "No, tell Rusty what to do instead".to_string()),
+            ]
+        );
+        assert_eq!(
+            prompt_choices("file_edit", r#"{"path":"a.rs"}"#)[1],
+            (
+                Session,
+                "Yes, and don't ask again for file edits until Rusty quits".to_string()
+            )
+        );
+        assert_eq!(
+            prompt_choices("web_fetch", r#"{"url":"https://example.com"}"#)[1].1,
+            "Yes, and don't ask again for the web_fetch tool until Rusty quits"
+        );
+        // A command that can't be keyed exactly is only yes or no.
+        assert_eq!(
+            prompt_choices("bash", r#"{"command":"ls | wc -l"}"#)
+                .into_iter()
+                .map(|(c, _)| c)
+                .collect::<Vec<_>>(),
+            vec![Once, Deny]
+        );
+        assert!(!remembered_scope("x\u{1b}[2Jy").contains('\u{1b}'));
+        assert_eq!(
+            always_label("bash"),
+            "Yes, and always allow exactly this command"
+        );
+        assert_eq!(
+            always_label("apply_patch"),
+            "Yes, and always allow patches, in every project"
+        );
+    }
+
+    #[test]
+    fn approval_choices_use_the_wire_keys() {
+        assert_eq!(
+            serde_json::to_string(&ApprovalChoice::Once).unwrap(),
+            "\"allow_once\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ApprovalChoice::Session).unwrap(),
+            "\"allow_session\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ApprovalChoice::Deny).unwrap(),
+            "\"deny\""
+        );
+        assert!(serde_json::from_str::<ApprovalChoice>("\"allow_always\"").is_err());
     }
 
     #[test]
