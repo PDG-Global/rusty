@@ -848,17 +848,26 @@ impl Tool for BashTool {
                 rusty_core::sandbox::NetworkPolicy::Denied,
             );
             // Git identity is passed explicitly: the config files that hold
-            // it are not readable inside the sandbox. A value the host
-            // already sets wins — it is the caller's explicit choice.
+            // it are not readable inside the sandbox. Host-set values win,
+            // and the name and email are taken as a pair per role: a host
+            // author name is never completed with the config's email (or
+            // vice versa) — a half-and-half identity is worse than none.
             let mut child_env = plan.child_env.clone();
             if let Some((name, email)) = rusty_core::sandbox::git_identity(&canon).await {
-                for (k, v) in [
-                    ("GIT_AUTHOR_NAME", &name),
-                    ("GIT_COMMITTER_NAME", &name),
-                    ("GIT_AUTHOR_EMAIL", &email),
-                    ("GIT_COMMITTER_EMAIL", &email),
+                let has = |env: &[(std::ffi::OsString, std::ffi::OsString)], k: &str| {
+                    env.iter().any(|(ek, _)| ek == k)
+                };
+                let author_taken =
+                    has(&child_env, "GIT_AUTHOR_NAME") || has(&child_env, "GIT_AUTHOR_EMAIL");
+                let committer_taken =
+                    has(&child_env, "GIT_COMMITTER_NAME") || has(&child_env, "GIT_COMMITTER_EMAIL");
+                for (k, v, taken) in [
+                    ("GIT_AUTHOR_NAME", &name, author_taken),
+                    ("GIT_COMMITTER_NAME", &name, committer_taken),
+                    ("GIT_AUTHOR_EMAIL", &email, author_taken),
+                    ("GIT_COMMITTER_EMAIL", &email, committer_taken),
                 ] {
-                    if !child_env.iter().any(|(ek, _)| ek == k) {
+                    if !taken {
                         child_env.push((std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
                     }
                 }

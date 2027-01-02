@@ -34,9 +34,13 @@ pub async fn build_system_context(working_dir: &Path) -> String {
         working_dir.display()
     ));
 
-    // Git status
-    if let Some(output) =
-        crate::sandbox::harness_git_output(working_dir, &["status", "--short"]).await
+    // Git status. Submodules are ignored: an agent-built `.git` at a
+    // submodule path would be a second config the harness did not pin.
+    if let Some(output) = crate::sandbox::harness_git_output(
+        working_dir,
+        &["status", "--short", "--ignore-submodules=all"],
+    )
+    .await
     {
         if output.status.success() {
             let status = String::from_utf8_lossy(&output.stdout);

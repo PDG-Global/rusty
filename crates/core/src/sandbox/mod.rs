@@ -303,23 +303,30 @@ fn sensitive_home_dirs(home: &Path) -> [PathBuf; 3] {
 /// the rule open still refuses symlinked components when the rule is
 /// built.
 /// The first symlink along `named` that a sandboxed command could have
-/// planted, if any. Two tests, both about who could have made the link:
-/// the sandboxed commands run as the current user, so a symlink *owned by
-/// that user* is one of theirs — this run's or an earlier one's — wherever
-/// it sits; and a link sitting at or inside a *write root* is in the
-/// agent's own area and refused even when someone else made it. Anything
-/// else (root-owned system layout like `/home` → `/var/home` on ostree,
-/// `/var` → `/private/var` on macOS) is outside what the agent can create
-/// and is followed — the landing is then policed by the rules that care
-/// where a path ends up (the sensitive refusals and the under-`$HOME`
-/// allowlist run on the canonical landing).
+/// planted, if any. Two tests, and together they hold whether the sandbox
+/// runs as root or not:
 ///
-/// A path that does not exist yet has no hops to inspect; the rule open
-/// still refuses symlinked components when the rule is built
-/// (`RESOLVE_NO_SYMLINKS`).
+/// - **Ownership:** only root-owned hops are followed. A link owned by
+///   the sandbox's user — or by any other non-root user (a pre-planted
+///   `/tmp/x` symlink named as `CARGO_TARGET_DIR`, say) — is refused:
+///   anything not root-owned could have been planted to redirect a grant.
+///   Root owns the platform's layout (`/home` → `/var/home` on ostree,
+///   `/var` → `/private/var` on macOS, `/proc/mounts` → `self/mounts`),
+///   and following those is what keeps root and containers working.
+/// - **Location:** a hop at or inside a write root is refused whoever
+///   owns it. Write access is confined to those roots by Landlock even for
+///   root, so a link there is in the agent's own area and suspect.
+///
+/// Everything followed is still policed where it lands: the sensitive
+/// refusals and the under-`$HOME` allowlist run on the canonical landing.
+/// Ownership is synthetic on drvfs, 9p and squashed NFS; the rule-open
+/// `RESOLVE_NO_SYMLINKS` check is the backstop there. A path that does
+/// not exist yet has no hops to inspect; the rule open still refuses
+/// symlinked components when the rule is built.
 fn agent_symlink_hop(named: &Path, write_roots: &[PathBuf]) -> Option<PathBuf> {
-    // Write roots are canonicalised later in `resolve_and_validate`, so
-    // compare against both forms here.
+    // Write roots are canonicalised later in `resolve_and_validate`, and
+    // `named` has already been normalised through the platform aliases,
+    // so compare against both the raw and the canonical form.
     let canon_roots: Vec<PathBuf> = write_roots
         .iter()
         .map(|w| std::fs::canonicalize(w).unwrap_or_else(|_| w.clone()))
@@ -334,15 +341,9 @@ fn agent_symlink_hop(named: &Path, write_roots: &[PathBuf]) -> Option<PathBuf> {
         if !meta.file_type().is_symlink() {
             continue;
         }
-        if hop_owned_by_us(&meta) {
+        if !hop_owned_by_root(&meta) {
             return Some(prefix);
         }
-        // Not ours: only refuse when it sits in the agent's own area (the
-        // symlink's own path or its resolved parent matching a write root).
-        let parent = prefix
-            .parent()
-            .map(std::fs::canonicalize)
-            .and_then(Result::ok);
         let inside = write_roots
             .iter()
             .zip(canon_roots.iter())
@@ -351,12 +352,6 @@ fn agent_symlink_hop(named: &Path, write_roots: &[PathBuf]) -> Option<PathBuf> {
                     || prefix.starts_with(raw)
                     || prefix == *canon
                     || prefix.starts_with(canon)
-                    || match &parent {
-                        Some(p) => {
-                            p == canon || p.starts_with(canon) || p == raw || p.starts_with(raw)
-                        }
-                        None => false,
-                    }
             });
         if inside {
             return Some(prefix);
@@ -365,23 +360,19 @@ fn agent_symlink_hop(named: &Path, write_roots: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-/// Could this sandbox's own user have created the symlink? Sandboxed
-/// commands run as the current user, so anything owned by that user is
-/// treat as planted; ownership by anyone else (root on shared layout, or
-/// another account on a shared machine) is not something the agent can
-/// forge.
+/// Is this hop root-owned? Root owns the platform's layout aliases; the
+/// sandbox's user owns anything it could have planted. On filesystems
+/// with synthetic ownership (drvfs, 9p, squashed NFS) this judgement is
+/// weak — the rule-open `RESOLVE_NO_SYMLINKS` check is the backstop.
 #[cfg(unix)]
-fn hop_owned_by_us(meta: &std::fs::Metadata) -> bool {
+fn hop_owned_by_root(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    // SAFETY: geteuid takes no arguments and cannot fail.
-    meta.uid() == unsafe { libc::geteuid() }
+    meta.uid() == 0
 }
 
 #[cfg(not(unix))]
-fn hop_owned_by_us(_meta: &std::fs::Metadata) -> bool {
-    // No ownership story to lean on: treat every symlink as planted and
-    // refuse it (the strict pre-round-4 behaviour).
-    true
+fn hop_owned_by_root(_meta: &std::fs::Metadata) -> bool {
+    false // no ownership story to lean on: treat every symlink as planted
 }
 
 /// Is `p` a symlink sitting where the agent could have put it? The agent
@@ -434,13 +425,28 @@ fn all_paths(plan: &SandboxPlan) -> impl Iterator<Item = &PathBuf> {
 
 /// The fixed git configuration files the harness names itself (the user's
 /// global config), plus the include chain those files name. Includes are
-/// followed only from files that land outside every write root: a config
+/// followed only from files that land outside every writable root: a config
 /// file the agent could have written is not the user speaking, and its
-/// `include.path` must not name grants. Bounded: at most
-/// [`INCLUDE_LIMIT`] granted files, each a regular file (a fifo here would
-/// stall the read).
-fn config_include_chain(roots: &[PathBuf], write_roots: &[PathBuf]) -> Vec<PathBuf> {
+/// `include.path` must not name grants. `includeIf` conditions are
+/// honoured where cheap: a `gitdir:` pattern that cannot match this
+/// checkout (evaluated against `repo_paths` — the top and its git dir, the
+/// paths git itself matches against) is skipped; anything undecided —
+/// globs, other condition kinds — is followed, because an under-grant
+/// means git meets EACCES on a file it really reads and the identity read
+/// fails whole. Bounded: at most [`INCLUDE_LIMIT`] granted files, each a
+/// small regular file (a fifo here would stall the read, a huge one would
+/// eat memory).
+fn config_include_chain(
+    roots: &[PathBuf],
+    deny: &[PathBuf],
+    repo_paths: &[PathBuf],
+) -> Vec<PathBuf> {
     const INCLUDE_LIMIT: usize = 16;
+    // The chain's files arrive canonical; the deny list may not be.
+    let deny: Vec<PathBuf> = deny
+        .iter()
+        .map(|w| std::fs::canonicalize(w).unwrap_or_else(|_| w.clone()))
+        .collect();
     let home = dirs::home_dir();
     let mut out: Vec<PathBuf> = Vec::new();
     let mut queue: Vec<PathBuf> = roots.to_vec();
@@ -448,24 +454,28 @@ fn config_include_chain(roots: &[PathBuf], write_roots: &[PathBuf]) -> Vec<PathB
         if out.len() >= INCLUDE_LIMIT {
             break;
         }
-        // Regular files only: a fifo here would stall the read.
-        match std::fs::metadata(&file) {
-            Ok(m) if m.is_file() => {}
-            _ => continue,
-        }
+        // Canonical first: the deny list is canonical and a name that
+        // reaches a writable spot through an alias must still be refused.
+        let file = std::fs::canonicalize(&file).unwrap_or(file);
         // Only the user's own configuration names grants. A file inside a
-        // write root could have been rewritten by a command, so its
-        // includes are followed for nothing.
-        if write_roots.iter().any(|w| file.starts_with(w)) {
+        // writable spot could have been rewritten by a command, so its
+        // includes are followed for nothing — and nothing is read from it.
+        if deny.iter().any(|w| file.starts_with(w)) {
             continue;
         }
-        let text = match std::fs::read_to_string(&file) {
-            Ok(t) => t,
-            Err(_) => continue,
+        // Small regular files only: a fifo here would stall the read.
+        let text = match read_small_file(&file) {
+            Some(t) => t,
+            None => continue,
         };
-        for target in config_include_targets(&text) {
+        for (condition, target) in config_include_targets(&text) {
             if out.len() >= INCLUDE_LIMIT {
                 break;
+            }
+            if let Some(cond) = condition {
+                if !includeif_may_match(&cond, repo_paths) {
+                    continue;
+                }
             }
             let target = expand_home(target, home.as_deref());
             let resolved = if target.is_absolute() {
@@ -476,7 +486,7 @@ fn config_include_chain(roots: &[PathBuf], write_roots: &[PathBuf]) -> Vec<PathB
             if let Ok(c) = std::fs::canonicalize(&resolved) {
                 if !roots.contains(&c)
                     && !out.contains(&c)
-                    && !write_roots.iter().any(|w| c.starts_with(w))
+                    && !deny.iter().any(|w| c.starts_with(w))
                 {
                     out.push(c.clone());
                     queue.push(c);
@@ -488,32 +498,70 @@ fn config_include_chain(roots: &[PathBuf], write_roots: &[PathBuf]) -> Vec<PathB
     out
 }
 
+/// May this `includeIf` condition apply to this checkout? Only `gitdir:`
+/// patterns are evaluated, against the repository paths git itself
+/// matches (the top and its git dir). Anything that cannot be decided
+/// here — globs, other condition kinds — returns `true`: git evaluates the
+/// condition itself and reads the target when it matches, so a wrong
+/// "no" costs the whole identity read (EACCES on a file git opens), while
+/// a wrong "yes" grants one more user-named file.
+fn includeif_may_match(condition: &str, repo_paths: &[PathBuf]) -> bool {
+    let Some((pattern, ci)) = condition
+        .strip_prefix("gitdir:")
+        .map(|p| (p, false))
+        .or_else(|| condition.strip_prefix("gitdir/i:").map(|p| (p, true)))
+    else {
+        return true; // onbranch:, hasconfig:, ... — not decided here
+    };
+    if pattern.contains(['*', '?', '[']) {
+        return true; // glob: git's wildmatch decides, not here
+    }
+    let pattern = expand_home(pattern.to_string(), dirs::home_dir().as_deref());
+    // A trailing `/` is the "everything below" form.
+    let base = pattern.to_string_lossy().trim_end_matches('/').to_string();
+    let base_cmp = if ci { base.to_lowercase() } else { base };
+    repo_paths.iter().any(|p| {
+        let s = p.to_string_lossy();
+        let s = if ci { s.to_lowercase() } else { s.to_string() };
+        s == base_cmp || s.starts_with(&(base_cmp.clone() + "/"))
+    })
+}
+
 /// The `path` values of `include` / `includeIf` sections in a git config
-/// file. Anything else is ignored; an unrecognised include simply does not
-/// get granted (git then fails closed on it, losing nothing sensitive).
-fn config_include_targets(text: &str) -> Vec<String> {
+/// file, each with its `includeIf` condition (if any). Anything else is
+/// ignored; an unrecognised include simply does not get granted (git then
+/// fails closed on it, losing nothing sensitive).
+fn config_include_targets(text: &str) -> Vec<(Option<String>, String)> {
     let mut out = Vec::new();
-    let mut in_include = false;
+    let mut condition: Option<Option<String>> = None; // Some(None) = plain [include]
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
-            in_include = line
-                .strip_prefix("[include]")
-                .or_else(|| line.strip_prefix("[includeIf"))
-                .is_some();
-            continue;
-        }
-        if !in_include {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            if key.trim() == "path" {
-                let v = value.trim();
-                let v = v
+            condition = if line.starts_with("[includeIf") {
+                let rest = line.strip_prefix("[includeIf").unwrap_or("").trim_start();
+                let cond = rest
                     .strip_prefix('"')
-                    .and_then(|v| v.strip_suffix('"'))
-                    .unwrap_or(v);
-                out.push(v.to_string());
+                    .and_then(|r| r.split_once('"').map(|(c, _)| c))
+                    .unwrap_or("");
+                Some(Some(cond.to_string()))
+            } else if line.starts_with("[include]") {
+                Some(None)
+            } else {
+                // Some other section: its keys are not includes.
+                None
+            };
+            continue;
+        }
+        if let Some(cond) = &condition {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim() == "path" {
+                    let v = value.trim();
+                    let v = v
+                        .strip_prefix('"')
+                        .and_then(|v| v.strip_suffix('"'))
+                        .unwrap_or(v);
+                    out.push((cond.clone(), v.to_string()));
+                }
             }
         }
     }
@@ -535,7 +583,9 @@ fn expand_home(p: String, home: Option<&Path>) -> PathBuf {
 /// land, or a symlinked prefix — `link -> ~/.aws` with `link/new` — would
 /// sail past the under-`$HOME` checks on its lexical name and be opened
 /// through the link later. So: canonicalise the deepest existing ancestor
-/// and append the missing tail unchanged.
+/// and append the missing tail unchanged, normalised (a `..` in the tail
+/// after a missing component resolves textually — the name claims no
+/// more than that, and anything else fails ENOENT anyway).
 fn canon_deep(p: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(p) {
         return c;
@@ -545,7 +595,7 @@ fn canon_deep(p: &Path) -> PathBuf {
     loop {
         let (parent, name) = match (cur.parent(), cur.file_name()) {
             (Some(p), Some(n)) => (p.to_path_buf(), n.to_os_string()),
-            _ => return p.to_path_buf(), // nothing exists anywhere along it
+            _ => return lexical_normalised(p), // nothing exists anywhere along it
         };
         tail.push(name);
         cur = parent;
@@ -554,7 +604,7 @@ fn canon_deep(p: &Path) -> PathBuf {
             for component in tail.iter().rev() {
                 out.push(component);
             }
-            return out;
+            return lexical_normalised(&out);
         }
     }
 }
@@ -605,13 +655,14 @@ fn resolve_and_validate(mut plan: SandboxPlan) -> Result<SandboxPlan, String> {
     let wd = plan.working_dir.clone();
 
     // Rule 1: a name must land where it says — but only the agent can be
-    // the one lying. A symlink redirecting a grant is only a threat when
-    // the symlink sits where the sandboxed agent can write (a write root);
-    // system layout (`/home` → `/var/home` on ostree, `/var` →
-    // `/private/var` on macOS) is root-owned and outside every write root,
-    // and the user's own symlinks are their own intent. So the check is:
-    // refuse when any symlink along the named path is at or inside a write
-    // root. What still lands wrong is then caught where it matters — the
+    // the one lying. A symlink hop is refused unless it is root-owned
+    // (system layout: `/home` → `/var/home` on ostree, `/var` →
+    // `/private/var` on macOS, `/proc/mounts` → `self/mounts`) and outside
+    // every write root. Anything else — the sandbox's own user or another
+    // non-root user's link — could have been planted to redirect a grant,
+    // wherever it sits; and a link inside a write root is suspect even
+    // when root owns it, because that is the one place a root-run agent
+    // can write. What still lands wrong is caught where it matters: the
     // sensitive refusals and the under-`$HOME` allowlist below run on the
     // canonical landing, not on the name.
     for r in all_paths(&plan) {
@@ -855,11 +906,35 @@ fn parse_commondir(contents: &str) -> Option<&str> {
     Some(path)
 }
 
+/// Read a small text file the git trust gate depends on: it must be a
+/// regular file (a fifo here would stall the read forever and a device
+/// node would never end) of at most 1 MB (git's own gitfile cap). This
+/// runs before any write-root test, so an agent-made path can reach it:
+/// nothing about the file is taken on faith.
+fn read_small_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    const MAX: u64 = 1024 * 1024;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    if meta.len() > MAX {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
 /// Read one back-link file (`gitdir`): a plain path, relative to the
 /// directory holding it.
 fn read_backlink_file(dir: &Path, name: &str) -> Option<PathBuf> {
     let file = dir.join(name);
-    let text = std::fs::read_to_string(&file).ok()?;
+    let text = read_small_file(&file)?;
     let path = parse_commondir(&text)?;
     // A trailing newline is the only whitespace git writes; anything
     // else is not a path we should trust.
@@ -879,7 +954,7 @@ fn read_backlink_file(dir: &Path, name: &str) -> Option<PathBuf> {
 /// directory. Minimal section-aware scan: only a `worktree` key of the
 /// `[core]` section counts, and anything ambiguous is not confirmation.
 fn core_worktree(git_dir: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(git_dir.join("config")).ok()?;
+    let text = read_small_file(&git_dir.join("config"))?;
     let mut in_core = false;
     for line in text.lines() {
         let line = line.trim();
@@ -916,8 +991,12 @@ fn core_worktree(git_dir: &Path) -> Option<PathBuf> {
 /// - submodule / separate git dir: `<d>/config` has `core.worktree` = top;
 /// - the common dir of a linked worktree: some
 ///   `<d>/worktrees/<name>/gitdir` names `<top>/.git`.
+///
+/// The comparison target is the **literal** `<top>/.git` of the canonical
+/// top — never a re-canonicalised form, which would follow a symlinked
+/// `.git` and let another checkout's real back-link vouch for us.
 fn back_link_confirms(d: &Path, top: &Path) -> bool {
-    let top_git = std::fs::canonicalize(top.join(".git")).unwrap_or_else(|_| top.join(".git"));
+    let top_git = top.join(".git");
     if let Some(target) = read_backlink_file(d, "gitdir") {
         if target == top_git {
             return true;
@@ -940,28 +1019,61 @@ fn back_link_confirms(d: &Path, top: &Path) -> bool {
     false
 }
 
-/// Walk up from `start` looking for `.git`. Returns the worktree top and
-/// the out-of-tree git directories that belong to *this* checkout and to
-/// nothing else — the state `git status`/`git log` need to see their way
-/// out of a subdirectory, linked worktree or submodule.
+/// Walk up from `start` looking for `.git`. Returns the worktree top, the
+/// git directory GIT_DIR pins to, and the out-of-tree directories that
+/// belong to *this* checkout and to nothing else — the state `git
+/// status`/`git log` need to see their way out of a subdirectory, linked
+/// worktree or submodule.
 ///
 /// A `.git` *file* is a pointer, and the agent can write it. A pointer
 /// target is only ever granted when it proves the relationship: it must
 /// lie outside every writable root (so nothing in it is agent-written)
 /// and carry a back-link naming this top (`back_link_confirms`). Without
-/// both, the target is left ungranted and the git call fails closed —
-/// which is also what kills the `.git`-points-at-`~/.aws` breakout and
-/// the pointer-at-a-foreign-repo log leak. All returned paths are
-/// canonical: they were resolved by walking and reading real files.
-fn resolve_git_dirs(start: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+/// both, no grant happens and no `GIT_DIR` is returned — the harness
+/// pins git to an empty directory instead and the call fails closed.
+/// That is what kills the `.git`-points-at-`~/.aws` breakout, the
+/// pointer-at-a-foreign-repo log leak, and the bare-repo-in-a-subdirectory
+/// config execution: git is pinned to exactly this resolution and never
+/// runs its own discovery (which would also check each directory itself
+/// for bare-repo shape — something this walk deliberately does not do,
+/// because the pinning makes the two agree by construction).
+///
+/// A symlinked `.git` is refused outright: following one would let another
+/// checkout's real back-link vouch for a pointer we cannot trust, and the
+/// back-link comparison target is this top's *literal* `.git` for the
+/// same reason.
+///
+/// `deny` is everything the agent can write across commands — the
+/// workspace, the private temp roots, the host's `TMPDIR` and
+/// `CARGO_TARGET_DIR`. A pointer target inside any of them is rejected
+/// *before a single byte is read from it*: those files are agent-made,
+/// and reading them first is how a `mkfifo` in one hangs the harness and
+/// an oversized one eats memory. What is read is then capped and required
+/// to be a regular file (`read_small_file`). All returned paths are
+/// canonical.
+fn resolve_git_dirs(start: &Path, deny: &[PathBuf]) -> Option<(PathBuf, PathBuf, Vec<PathBuf>)> {
+    let deny: Vec<PathBuf> = deny
+        .iter()
+        .map(|w| std::fs::canonicalize(w).unwrap_or_else(|_| w.clone()))
+        .collect();
     let mut cur = std::fs::canonicalize(start).ok()?;
     loop {
         let dot_git = cur.join(".git");
+        let is_symlink = std::fs::symlink_metadata(&dot_git)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_symlink {
+            // Refused: git would follow it, and its owner's back-links
+            // vouch for that owner's checkout, not ours.
+            return None;
+        }
         if dot_git.is_dir() {
-            return Some((cur, Vec::new()));
+            // In-tree repository: the git dir is under the top, so it is
+            // covered by whatever grant the top gets.
+            return Some((cur.clone(), dot_git, Vec::new()));
         }
         if dot_git.is_file() {
-            let text = std::fs::read_to_string(&dot_git).ok()?;
+            let text = read_small_file(&dot_git)?;
             let target = parse_gitfile(&text)?;
             let resolved = {
                 let p = Path::new(target);
@@ -972,10 +1084,17 @@ fn resolve_git_dirs(start: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
                 }
             };
             let gitdir = std::fs::canonicalize(resolved).ok()?;
+            // Trust gate, before any read: a target the agent can write
+            // proves nothing — its back-link is just more agent text.
+            if deny.iter().any(|w| gitdir.starts_with(w)) {
+                return Some((cur.clone(), PathBuf::new(), Vec::new()));
+            }
             let mut outside = Vec::new();
+            let mut pinned = PathBuf::new();
             if back_link_confirms(&gitdir, &cur) {
+                pinned = gitdir.clone();
                 outside.push(gitdir.clone());
-                if let Ok(text) = std::fs::read_to_string(gitdir.join("commondir")) {
+                if let Some(text) = read_small_file(&gitdir.join("commondir")) {
                     if let Some(rel) = parse_commondir(&text) {
                         let p = Path::new(rel);
                         let common = if p.is_absolute() {
@@ -984,7 +1103,10 @@ fn resolve_git_dirs(start: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
                             gitdir.join(p)
                         };
                         if let Ok(common) = std::fs::canonicalize(common) {
-                            if common != gitdir && back_link_confirms(&common, &cur) {
+                            if common != gitdir
+                                && !deny.iter().any(|w| common.starts_with(w))
+                                && back_link_confirms(&common, &cur)
+                            {
                                 outside.push(common);
                             }
                         }
@@ -998,29 +1120,51 @@ fn resolve_git_dirs(start: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
             } else if outside.len() == 2 && outside[1].starts_with(&outside[0]) {
                 outside.remove(1);
             }
-            return Some((cur, outside));
+            return Some((cur, pinned, outside));
         }
         cur = cur.parent()?.to_path_buf();
     }
 }
 
 /// A `git` invocation for harness use, sandboxed like the bash tool
-/// (network off, environment allowlist, no `$HOME`) and hardened with
-/// config flags as defense in depth (`core.fsmonitor=`,
-/// `core.hooksPath=/dev/null`, `protocol.ext.allow=never`). A poisoned
-/// repository configuration — a filter driver in `.gitattributes`, a
-/// `log.showSignature` + `gpg.program` pair — executes inside the sandbox
-/// where it gains nothing. For simple read-only queries only; the repo
-/// directory is the sandbox workspace (found by walking up, so
-/// subdirectories, worktrees and submodules see their git state), and with
-/// `GIT_OPTIONAL_LOCKS=0` git never writes its index back.
+/// (network off, environment allowlist, no `$HOME`) and hardened so git
+/// discovers nothing on its own: `GIT_DIR`/`GIT_WORK_TREE` pin it to what
+/// `resolve_git_dirs` resolved — the same repo the trust gate vouched for,
+/// not whatever a hostile directory would have had git pick up — and
+/// `safe.bareRepository=explicit` plus `GIT_CEILING_DIRECTORIES` refuse
+/// discovery even if the pinning were lost. The remaining config flags
+/// (`core.fsmonitor=`, `core.hooksPath=/dev/null`,
+/// `protocol.ext.allow=never`) close the exec routes a poisoned
+/// repository configuration would take: a filter driver in
+/// `.gitattributes`, a `log.showSignature` + `gpg.program` pair. What is
+/// left executes inside the sandbox where it gains nothing.
+///
+/// The plan grants the *agent's own* working directory as the only write
+/// root — never the repo top, which in a monorepo is wider than the
+/// workspace. The top and the proven git directories are read-only, which
+/// is all `GIT_OPTIONAL_LOCKS=0` read-only queries need. If nothing was
+/// resolved (no repo, or an unproven pointer), `GIT_DIR` pins to an empty
+/// directory under the private temp root: `git config --list` still sees
+/// the global config (identity works outside a repo) while `log`/`status`
+/// fail cleanly with "not a git repository" instead of finding an
+/// agent-built one.
 fn harness_git_cmd(
     dir: &Path,
     tmp: &Path,
     extra_env: &[(&str, std::ffi::OsString)],
     extra_files: &[PathBuf],
 ) -> Result<tokio::process::Command, String> {
-    let (top, git_dirs) = resolve_git_dirs(dir).unwrap_or_else(|| (dir.to_path_buf(), Vec::new()));
+    // Everything the agent can write across commands: the workspace, the
+    // private temp root, and the host's persistent writable spots. A git
+    // directory inside any of them proves nothing and is never trusted.
+    let mut deny: Vec<PathBuf> = vec![dir.to_path_buf(), tmp.to_path_buf()];
+    for key in ["TMPDIR", "CARGO_TARGET_DIR"] {
+        if let Some(v) = std::env::var_os(key) {
+            deny.push(PathBuf::from(v));
+        }
+    }
+    let (top, git_dir, git_dirs) = resolve_git_dirs(dir, &deny)
+        .unwrap_or_else(|| (dir.to_path_buf(), PathBuf::new(), Vec::new()));
     let mut cmd = tokio::process::Command::new("git");
     cmd.args([
         "-c",
@@ -1029,6 +1173,8 @@ fn harness_git_cmd(
         "core.hooksPath=/dev/null",
         "-c",
         "protocol.ext.allow=never",
+        "-c",
+        "safe.bareRepository=explicit",
     ]);
     cmd.current_dir(dir).env_clear().kill_on_drop(true);
     let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
@@ -1057,24 +1203,64 @@ fn harness_git_cmd(
         "GIT_OPTIONAL_LOCKS",
         std::ffi::OsString::from("0"),
     );
+    // Pin git to the resolved repository. An empty directory under the
+    // private temp root stands for "no repository": config reads still
+    // work, repo queries fail closed.
+    let empty_git_dir = if git_dir.as_os_str().is_empty() {
+        let d = tmp.join("no-repo");
+        std::fs::create_dir_all(&d).map_err(|e| format!("cannot create the empty git dir: {e}"))?;
+        d
+    } else {
+        git_dir.clone()
+    };
+    put(
+        &mut cmd,
+        &mut env,
+        "GIT_DIR",
+        empty_git_dir.clone().into_os_string(),
+    );
+    put(
+        &mut cmd,
+        &mut env,
+        "GIT_WORK_TREE",
+        top.clone().into_os_string(),
+    );
+    // Belt and braces on top of the pinning: discovery, if it ever ran,
+    // must stop at the top and may not treat any directory as a bare
+    // repository.
+    put(
+        &mut cmd,
+        &mut env,
+        "GIT_CEILING_DIRECTORIES",
+        top.clone().into_os_string(),
+    );
     for (key, val) in extra_env {
         put(&mut cmd, &mut env, key, val.clone());
     }
     // Same enforcement as the bash tool; on platforms without a mechanism
-    // this still gets the clean environment and hardened flags.
-    let mut plan = build_plan(&top, &env, NetworkPolicy::Denied);
+    // this still gets the clean environment and hardened flags. The
+    // working directory is the agent's own — never the repo top, which in
+    // a monorepo is wider than the workspace and would become a write
+    // root. The top is read-only, which is all the pinned queries need.
+    let mut plan = build_plan(dir, &env, NetworkPolicy::Denied);
+    if top != dir {
+        plan.read_roots.push(top.clone());
+    }
+    // The top is admitted alongside the git dirs: the walk up from the
+    // working directory found its `.git`, and nothing above the workspace
+    // is agent-writable, so that walk is the proof. Without this the
+    // under-`$HOME` allowlist would refuse a monorepo top at `~/…`.
+    plan.confirmed_git_dirs.push(top.clone());
     // Pointer-derived directories earn their grant two ways: the
     // back-link inside them names this top (so they are this checkout's
-    // git state and no other), and they lie outside every write root
-    // (so the agent could not have written the back-link). The second
-    // half is checked here, where the write roots are known; a dir inside
-    // a write root needs no grant anyway. Everything else about them is
-    // normal: `resolve_and_validate` runs rule 1, the sensitive refusals,
-    // the `~/.config` rule and the nesting check on them.
+    // git state and no other), and they lie outside every writable root
+    // (checked in `resolve_git_dirs`, before their files were read, so
+    // nothing agent-written is ever trusted as proof). Everything else
+    // about them is normal: `resolve_and_validate` runs rule 1, the
+    // sensitive refusals, the `~/.config` rule and the nesting check on
+    // them — and the under-`$HOME` allowlist admits them by the back-link
+    // proof, in `confirmed_git_dirs`.
     for d in &git_dirs {
-        if plan.write_roots.iter().any(|w| d.starts_with(w)) {
-            continue;
-        }
         if !d.starts_with(&top) {
             plan.read_roots.push(d.clone());
         }
@@ -1089,7 +1275,11 @@ fn harness_git_cmd(
             config_files.push(c);
         }
     }
-    config_files.extend(config_include_chain(&config_files, &plan.write_roots));
+    config_files.extend(config_include_chain(
+        &config_files,
+        &deny,
+        &[top.clone(), empty_git_dir.clone()],
+    ));
     plan.read_files.extend(config_files.iter().cloned());
     plan.named_config_files.extend(config_files.iter().cloned());
     prepare_spawn(cmd.as_std_mut(), plan)?;
@@ -1113,16 +1303,25 @@ pub async fn harness_git_output(dir: &Path, args: &[&str]) -> Option<std::proces
     }
 }
 
-/// The cached map behind the [`git_identity`] session cache.
-type GitIdentityCache = std::collections::HashMap<PathBuf, Option<(String, String)>>;
+/// The cached map behind the [`git_identity`] session cache. Entries carry
+/// the time they were made; the cache is short-lived so a config edit is
+/// picked up and — the point — one timeout does not disable identity for
+/// the whole session.
+type GitIdentityCache =
+    std::collections::HashMap<PathBuf, (std::time::Instant, Option<(String, String)>)>;
+
+/// How long a [`git_identity`] answer is reused. Long enough to keep a
+/// blocking include from costing the timeout on every command, short
+/// enough that a transient failure stops mattering quickly.
+const GIT_IDENTITY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Session cache for [`git_identity`]. The lookup runs a sandboxed
 /// `git config --list` whose include chain can block (a fifo include burns
 /// the full timeout), and the bash tool asks once per command for a value
 /// that changes only when the user edits their config. Keyed by canonical
 /// directory: repository-local config can set the identity per checkout.
-/// A failed lookup is cached too — that is what keeps a pathological
-/// config from costing ten seconds on every command.
+/// Failed lookups are cached for the same TTL — without that, a single
+/// timeout would disable identity for the rest of the session.
 static GIT_IDENTITY_CACHE: std::sync::LazyLock<std::sync::Mutex<GitIdentityCache>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
@@ -1135,13 +1334,15 @@ static GIT_IDENTITY_CACHE: std::sync::LazyLock<std::sync::Mutex<GitIdentityCache
 pub async fn git_identity(dir: &Path) -> Option<(String, String)> {
     let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     if let Ok(cache) = GIT_IDENTITY_CACHE.lock() {
-        if let Some(hit) = cache.get(&key) {
-            return hit.clone();
+        if let Some((at, hit)) = cache.get(&key) {
+            if at.elapsed() < GIT_IDENTITY_TTL {
+                return hit.clone();
+            }
         }
     }
     let value = git_identity_uncached(dir).await;
     if let Ok(mut cache) = GIT_IDENTITY_CACHE.lock() {
-        cache.insert(key, value.clone());
+        cache.insert(key, (std::time::Instant::now(), value.clone()));
     }
     value
 }
@@ -1655,10 +1856,10 @@ mod tests {
         let victim = tmp.path().join("victim");
         std::fs::create_dir(&victim).unwrap();
         std::fs::write(work.join(".git"), format!("gitdir: {}\n", victim.display())).unwrap();
-        let (top, outside) = resolve_git_dirs(&work).unwrap();
+        let (top, pinned, outside) = resolve_git_dirs(&work, &[]).unwrap();
         assert_eq!(top, std::fs::canonicalize(&work).unwrap());
         assert!(
-            outside.is_empty(),
+            outside.is_empty() && pinned.as_os_str().is_empty(),
             "pointer target without back-link must not be granted: {:?}",
             outside
         );
@@ -1670,9 +1871,55 @@ mod tests {
         std::fs::write(work.join(".git"), "gitdir:  /nope\n").unwrap();
         // An unresolvable pointer returns None — the harness then grants
         // nothing and the git call fails closed, which is just as good.
-        if let Some((_, outside)) = resolve_git_dirs(&work) {
-            assert!(outside.is_empty(), "{:?}", outside);
+        if let Some((_, pinned, outside)) = resolve_git_dirs(&work, &[]) {
+            assert!(
+                outside.is_empty() && pinned.as_os_str().is_empty(),
+                "{:?}",
+                outside
+            );
         }
+    }
+
+    #[test]
+    fn resolve_git_dirs_never_trusts_targets_inside_writable_roots() {
+        // A forged back-link inside a writable root proves nothing: the
+        // agent wrote both ends. The deny set must be checked before the
+        // target's files are read at all — this is the read-ordering fix.
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let fake = work.join("fake-git");
+        std::fs::create_dir(&fake).unwrap();
+        // forged: a complete, correctly-shaped back-link pair, both ends
+        // inside the writable root
+        std::fs::write(work.join(".git"), format!("gitdir: {}\n", fake.display())).unwrap();
+        std::fs::write(
+            fake.join("gitdir"),
+            format!("{}\n", work.join(".git").display()),
+        )
+        .unwrap();
+        let (top, pinned, outside) = resolve_git_dirs(&work, &[work.clone()]).unwrap();
+        assert_eq!(top, std::fs::canonicalize(&work).unwrap());
+        assert!(
+            outside.is_empty() && pinned.as_os_str().is_empty(),
+            "a back-link inside a writable root must not be trusted: {:?}",
+            outside
+        );
+    }
+
+    #[test]
+    fn resolve_git_dirs_refuses_symlinked_git() {
+        // `ln -s ~/otherwt/.git ws/.git` must not borrow another
+        // checkout's back-links: the comparison target is this top's
+        // literal .git, and the symlink itself is refused outright.
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let other = tmp.path().join("otherwt");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join(".git"), "gitdir: /nowhere\n").unwrap();
+        std::os::unix::fs::symlink(other.join(".git"), work.join(".git")).unwrap();
+        assert!(resolve_git_dirs(&work, &[]).is_none());
     }
 
     #[test]
@@ -1700,13 +1947,70 @@ mod tests {
             format!("{}\n", work_git.display()),
         )
         .unwrap();
-        let (top, outside) = resolve_git_dirs(&work).unwrap();
+        let (top, pinned, outside) = resolve_git_dirs(&work, &[]).unwrap();
         assert_eq!(top, std::fs::canonicalize(&work).unwrap());
         let common = std::fs::canonicalize(main.join(".git")).unwrap();
+        assert_eq!(pinned, std::fs::canonicalize(wt).unwrap());
         assert!(
             outside.contains(&common),
             "common dir of the confirmed worktree must be granted: {:?}",
             outside
+        );
+    }
+
+    #[test]
+    fn config_includeif_gitdir_conditions_are_honoured() {
+        // `includeIf "gitdir:…"` is followed only when the condition can
+        // match the checkout; a clearly unrelated one names nothing. An
+        // undecidable condition (glob, other kind) is followed — an
+        // under-grant would make git fail on a file it really reads.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let repo = home.join("proj");
+        std::fs::create_dir(&repo).unwrap();
+        let global = home.join(".gitconfig");
+        let mine = home.join("mine.conf");
+        let theirs = home.join("theirs.conf");
+        let globbed = home.join("globbed.conf");
+        let branchy = home.join("branchy.conf");
+        std::fs::write(&mine, "[user]\n\tname = me\n").unwrap();
+        std::fs::write(&theirs, "[user]\n\tname = them\n").unwrap();
+        std::fs::write(&globbed, "[user]\n\tname = glob\n").unwrap();
+        std::fs::write(&branchy, "[user]\n\tname = branch\n").unwrap();
+        std::fs::write(
+            &global,
+            format!(
+                "[includeIf \"gitdir:{}\"]\n\tpath = {}\n\
+                 [includeIf \"gitdir:/opt/nowhere/\"]\n\tpath = {}\n\
+                 [includeIf \"gitdir:{}/**\"]\n\tpath = {}\n\
+                 [includeIf \"onbranch:main\"]\n\tpath = {}\n",
+                repo.display(),
+                mine.display(),
+                theirs.display(),
+                home.display(),
+                globbed.display(),
+                branchy.display(),
+            ),
+        )
+        .unwrap();
+        let chain = config_include_chain(&[global], &[], &[repo.join(".git"), repo.clone()]);
+        let has = |p: &PathBuf| chain.contains(&std::fs::canonicalize(p).unwrap());
+        assert!(
+            has(&mine),
+            "matching gitdir condition must be followed: {:?}",
+            chain
+        );
+        assert!(
+            !has(&theirs),
+            "unrelated gitdir condition must not: {:?}",
+            chain
+        );
+        assert!(has(&globbed), "glob is undecidable: {:?}", chain);
+        assert!(
+            has(&branchy),
+            "non-gitdir condition is undecidable: {:?}",
+            chain
         );
     }
 
@@ -1725,7 +2029,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&local, "[user]\n\tname = me\n").unwrap();
-        let chain = config_include_chain(std::slice::from_ref(&global), &[]);
+        let chain = config_include_chain(std::slice::from_ref(&global), &[], &[]);
         assert!(
             chain.contains(&std::fs::canonicalize(&local).unwrap()),
             "an include from the named config must be granted: {:?}",
@@ -1737,43 +2041,53 @@ mod tests {
         std::fs::create_dir(&work).unwrap();
         let evil = work.join("config");
         std::fs::write(&evil, format!("[include]\n\tpath = {}\n", local.display())).unwrap();
-        let chain = config_include_chain(&[evil], std::slice::from_ref(&work));
+        let chain = config_include_chain(&[evil], std::slice::from_ref(&work), &[]);
         assert!(chain.is_empty(), "{:?}", chain);
         // the chain is bounded and does not loop
         let a = home.join("a");
         let b = home.join("b");
         std::fs::write(&a, format!("[include]\n\tpath = {}\n", b.display())).unwrap();
         std::fs::write(&b, format!("[include]\n\tpath = {}\n", a.display())).unwrap();
-        let chain = config_include_chain(&[a], &[]);
+        let chain = config_include_chain(&[a], &[], &[]);
         assert!(chain.len() <= 16, "{:?}", chain);
     }
 
     #[test]
     fn symlink_hop_refused_for_user_owned_links() {
-        // The sandboxed commands run as the current user, so a symlink
-        // that user owns is refused wherever it sits — inside a write root
-        // (the swap case) or outside one.
+        // The rule refuses a hop unless root owns it (system layout) and
+        // it sits outside every write root. A link this test creates is
+        // owned by the effective user, so its expectation depends on who
+        // the runner is: a non-root runner's links are refused wherever
+        // they sit; a root runner's are root-owned and followed outside
+        // write roots — but still refused inside one, which is the case
+        // that matters either way (Landlock confines even root to the
+        // write roots, so a root-planted link lives there).
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().join("work");
         let other = tmp.path().join("other");
         std::fs::create_dir(&work).unwrap();
         std::fs::create_dir(&other).unwrap();
-        // the swap: a link inside the workspace pointing out
+        // the swap: a link inside the workspace pointing out — refused
+        // whatever the runner's uid
         let link = work.join("target");
         std::os::unix::fs::symlink(&other, &link).unwrap();
         let hop = agent_symlink_hop(&link.join("deep").join("file"), std::slice::from_ref(&work));
         assert_eq!(hop.as_deref(), Some(link.as_path()));
-        // a user-owned link outside every write root is the agent's just
-        // the same
+        // a link outside every write root: refused for a normal runner
+        // (it could be the user's own planting), followed for root (root
+        // owns the platform's own layout links, e.g. /var on macOS, and
+        // every other fixture path traverses those)
         let out_link = tmp.path().join("elsewhere");
         std::os::unix::fs::symlink(&other, &out_link).unwrap();
-        assert_eq!(
-            agent_symlink_hop(&out_link.join("deep"), std::slice::from_ref(&work)).as_deref(),
-            Some(out_link.as_path())
-        );
-        // no user-owned hop anywhere: followed (this also covers the
-        // platform's own root-owned layout aliases — e.g. /var on macOS —
-        // which every other fixture path traverses)
+        let hop = agent_symlink_hop(&out_link.join("deep"), std::slice::from_ref(&work));
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let running_as_root = unsafe { libc::geteuid() == 0 };
+        if running_as_root {
+            assert_eq!(hop, None, "root-owned hop outside write roots is followed");
+        } else {
+            assert_eq!(hop.as_deref(), Some(out_link.as_path()));
+        }
+        // no symlink hop anywhere: followed
         assert_eq!(
             agent_symlink_hop(&work.join("deep").join("file"), std::slice::from_ref(&work)),
             None
