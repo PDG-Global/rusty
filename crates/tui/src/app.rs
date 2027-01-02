@@ -710,47 +710,24 @@ impl PermissionPromptState {
     }
 }
 
-/// What the tool's approvals are remembered as, for the option labels.
-fn remembered_scope(tool_name: &str) -> String {
-    match tool_name {
-        "file_edit" => "file edits".to_string(),
-        "file_write" => "file writes".to_string(),
-        "apply_patch" => "patches".to_string(),
-        other => format!("the {other} tool"),
-    }
-}
-
 /// The choices a permission prompt offers, with labels that say exactly what
-/// each one covers. Session and always keys come from `make_allow_key`: for
-/// bash that is the exact command, and commands it can't key are offered
-/// only yes or no.
+/// each one covers. They come from the shared source in core
+/// (`prompt_choices`), plus the terminal's own "always" choice after
+/// "session": for bash the exact command, and commands that can't be keyed
+/// are offered only yes or no.
 pub fn permission_options(request: &PermissionRequest) -> Vec<(PromptChoice, String)> {
-    let rememberable =
-        rusty_core::permissions::make_allow_key(&request.tool_name, &request.raw_input).is_some();
-    let mut options = vec![(PromptChoice::Once, "Yes".to_string())];
-    if rememberable {
-        if request.tool_name == "bash" {
-            options.push((
-                PromptChoice::Session,
-                "Yes, and don't ask again for this exact command until Rusty quits".to_string(),
-            ));
-            options.push((
-                PromptChoice::Always,
-                "Yes, and always allow exactly this command".to_string(),
-            ));
-        } else {
-            let scope = remembered_scope(&request.tool_name);
-            options.push((
-                PromptChoice::Session,
-                format!("Yes, and don't ask again for {scope} until Rusty quits"),
-            ));
-            options.push((
-                PromptChoice::Always,
-                format!("Yes, and always allow {scope}, in every project"),
-            ));
+    use rusty_core::permissions::{always_label, prompt_choices, ApprovalChoice};
+    let mut options = Vec::new();
+    for (choice, label) in prompt_choices(&request.tool_name, &request.raw_input) {
+        match choice {
+            ApprovalChoice::Once => options.push((PromptChoice::Once, label)),
+            ApprovalChoice::Session => {
+                options.push((PromptChoice::Session, label));
+                options.push((PromptChoice::Always, always_label(&request.tool_name)));
+            }
+            ApprovalChoice::Deny => options.push((PromptChoice::Deny, label)),
         }
     }
-    options.push((PromptChoice::Deny, "No, tell Rusty what to do instead".to_string()));
     options
 }
 
