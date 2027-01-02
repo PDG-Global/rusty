@@ -721,6 +721,53 @@ pub fn permission_mode_label(mode: rusty_core::PermissionMode) -> &'static str {
     }
 }
 
+/// What a permission mode does, in words, for the start screen and status line.
+pub fn permission_mode_description(mode: rusty_core::PermissionMode) -> &'static str {
+    match mode {
+        rusty_core::PermissionMode::Default => "Ask before changes",
+        rusty_core::PermissionMode::AcceptEdits => "Accept edits",
+        rusty_core::PermissionMode::BypassPermissions => "Bypass approvals",
+        rusty_core::PermissionMode::Plan => "Plan only",
+    }
+}
+
+/// The git branch checked out in `dir` or the nearest parent with a `.git`:
+/// the branch name, or a short commit id when HEAD is detached. Reads the
+/// HEAD file directly (no `git` process), following a worktree's `gitdir:`.
+pub fn git_branch_for(dir: &std::path::Path) -> Option<String> {
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        let dot_git = d.join(".git");
+        let git_dir = if dot_git.is_dir() {
+            Some(dot_git)
+        } else if dot_git.is_file() {
+            let text = std::fs::read_to_string(&dot_git).ok()?;
+            let rel = text.trim().strip_prefix("gitdir:")?.trim();
+            let p = std::path::Path::new(rel);
+            Some(if p.is_absolute() { p.to_path_buf() } else { d.join(p) })
+        } else {
+            None
+        };
+        if let Some(git_dir) = git_dir {
+            let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+            return parse_git_head(&head);
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+fn parse_git_head(head: &str) -> Option<String> {
+    let head = head.trim();
+    if let Some(r) = head.strip_prefix("ref:") {
+        let r = r.trim();
+        let name = r.strip_prefix("refs/heads/").unwrap_or(r);
+        return (!name.is_empty()).then(|| name.to_string());
+    }
+    let id: String = head.chars().take(7).collect();
+    (id.len() == 7 && id.chars().all(|c| c.is_ascii_hexdigit())).then_some(id)
+}
+
 /// Tracks the state of the `/settings` TUI overlay.
 #[derive(Debug, Clone)]
 pub struct SettingsState {
@@ -1043,6 +1090,9 @@ pub struct AppState {
     pub status: StatusInfo,
     /// Working directory to display in the status bar.
     pub working_dir: Option<String>,
+    /// Git branch of the working directory (short commit id when detached),
+    /// shown on the start screen and in the status line.
+    pub git_branch: Option<String>,
     pub streaming_text: String,
     /// Tool blocks accumulated during the current streaming turn
     pub streaming_tool_blocks: Vec<ToolBlock>,
@@ -1325,6 +1375,7 @@ impl Default for AppState {
             paste_counter: 0,
             pinned_todos: None,
             working_dir: None,
+            git_branch: None,
             file_picker: None,
             sidebar: crate::sidebar::SidebarState::default(),
             last_key_time: None,
@@ -2490,7 +2541,15 @@ impl AppState {
         self.needs_redraw = true;
     }
 
+    /// Re-read the git branch (it can change while Rusty works).
+    pub fn refresh_git_branch(&mut self) {
+        if let Some(dir) = self.working_dir.as_deref() {
+            self.git_branch = git_branch_for(std::path::Path::new(dir));
+        }
+    }
+
     pub fn finish_streaming(&mut self) {
+        self.refresh_git_branch();
         if !self.streaming_text.is_empty() {
             let tool_blocks = std::mem::take(&mut self.streaming_tool_blocks);
             let finished_text = self.streaming_text.clone();
@@ -3055,6 +3114,41 @@ fn rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn git_head_parsing() {
+        use super::parse_git_head;
+        assert_eq!(parse_git_head("ref: refs/heads/main\n").as_deref(), Some("main"));
+        assert_eq!(parse_git_head("ref: refs/heads/tui/start\n").as_deref(), Some("tui/start"));
+        assert_eq!(
+            parse_git_head("6abf9b79c0a1d2e3f4a5b6c7d8e9f0a1b2c3d4e5\n").as_deref(),
+            Some("6abf9b7")
+        );
+        assert_eq!(parse_git_head(""), None);
+        assert_eq!(parse_git_head("not a head"), None);
+    }
+
+    #[test]
+    fn git_branch_found_from_subfolder_and_worktree() {
+        use super::git_branch_for;
+        let root = std::env::temp_dir().join(format!("rusty-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Normal repo, asked from a subfolder.
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src/deep")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature\n").unwrap();
+        assert_eq!(git_branch_for(&repo.join("src/deep")).as_deref(), Some("feature"));
+        // Worktree: .git is a file pointing at the real git dir.
+        let wt_git = repo.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/other\n").unwrap();
+        let wt = root.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        assert_eq!(git_branch_for(&wt).as_deref(), Some("other"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn enter_after_a_pause_is_not_part_of_a_paste_burst() {
         let mut s = super::AppState::default();

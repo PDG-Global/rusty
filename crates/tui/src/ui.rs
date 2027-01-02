@@ -359,55 +359,195 @@ pub fn draw(app: &mut AppState, area: Rect, buf: &mut Buffer) {
     }
 }
 
-/// Return the Rusty mascot as styled ratatui Lines.
-fn mascot_lines() -> Vec<Line<'static>> {
-    let rust = Color::Rgb(184, 80, 31);
+const RUST: Color = Color::Rgb(184, 80, 31);
+
+/// The Rusty mascot, ten rows tall, as styled spans (no indent).
+fn mascot_rows() -> Vec<Vec<Span<'static>>> {
     let amber = Color::Rgb(244, 184, 96);
     let green = Color::Rgb(111, 207, 122);
-    let sr = Style::default().fg(rust);
+    let sr = Style::default().fg(RUST);
     let sa = Style::default().fg(amber);
     let sg = Style::default().fg(green);
-
     vec![
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  ╭─────────────────╮", sr),
-        ]),
-        Line::from(vec![
-            Span::styled("  │ ╭─────────────╮ │", sr),
-        ]),
-        Line::from(vec![
-            Span::styled("  │ │             │ │", sr),
-        ]),
-        Line::from(vec![
-            Span::styled("  │ │   ", sr),
+        vec![Span::styled("╭─────────────────╮", sr)],
+        vec![Span::styled("│ ╭─────────────╮ │", sr)],
+        vec![Span::styled("│ │             │ │", sr)],
+        vec![
+            Span::styled("│ │   ", sr),
             Span::styled("▊     ▊", sa),
             Span::styled("   │ │", sr),
-        ]),
-        Line::from(vec![
-            Span::styled("  │ │             │ │", sr),
-        ]),
-        Line::from(vec![
-            Span::styled("  │ │   ", sr),
+        ],
+        vec![Span::styled("│ │             │ │", sr)],
+        vec![
+            Span::styled("│ │   ", sr),
             Span::styled("╲_____╱", sa),
             Span::styled("   │ │", sr),
-        ]),
-        Line::from(vec![
-            Span::styled("  │ │             │ │", sr),
-        ]),
-        Line::from(vec![
-            Span::styled("  │ ╰─────────────╯ │", sr),
-        ]),
-        Line::from(vec![
-            Span::styled("  │  ▬▬▬        ", sr),
+        ],
+        vec![Span::styled("│ │             │ │", sr)],
+        vec![Span::styled("│ ╰─────────────╯ │", sr)],
+        vec![
+            Span::styled("│  ▬▬▬        ", sr),
             Span::styled("●", sg),
             Span::styled("   │", sr),
-        ]),
-        Line::from(vec![
-            Span::styled("  ╰─────────────────╯", sr),
-        ]),
-        Line::from(""),
+        ],
+        vec![Span::styled("╰─────────────────╯", sr)],
     ]
+}
+
+/// The permission mode in effect, counting the plan-mode toggle.
+fn effective_permission_mode(app: &AppState) -> rusty_core::PermissionMode {
+    if app.plan_mode {
+        rusty_core::PermissionMode::Plan
+    } else {
+        app.permission_mode
+    }
+}
+
+/// Cut spans to `max` display columns, ending with "…" when anything was cut.
+fn fit_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
+    let total: usize = spans.iter().map(|s| unicode_display_width(&s.content)).sum();
+    if total <= max {
+        return spans;
+    }
+    let mut out = Vec::new();
+    let mut used = 0;
+    let budget = max.saturating_sub(1);
+    for s in spans {
+        let w = unicode_display_width(&s.content);
+        if used + w <= budget {
+            used += w;
+            out.push(s);
+        } else {
+            let part = truncate_to_width(&s.content, budget - used);
+            out.push(Span::styled(part, s.style));
+            break;
+        }
+    }
+    if max > 0 {
+        out.push(Span::styled("…", Style::default().fg(Color::Gray)));
+    }
+    out
+}
+
+/// The start screen shown before the first message: the mascot with the
+/// version, folder, branch, model and approval mode beside it, then two
+/// example prompts and the keys that matter. Hidden once the user types.
+fn start_screen_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
+    let dim = Style::default().fg(Color::Gray);
+    let plain = Style::default().fg(Color::White);
+    let bold = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
+    let key = Style::default().fg(RUST);
+
+    let folder = app
+        .working_dir
+        .as_deref()
+        .map(tilde_path)
+        .unwrap_or_default();
+    let mut place = vec![Span::styled(folder, plain)];
+    if let Some(branch) = &app.git_branch {
+        place.push(Span::styled(" · ", dim));
+        place.push(Span::styled(branch.clone(), plain));
+    }
+    if !app.status.model.is_empty() {
+        place.push(Span::styled(" · ", dim));
+        place.push(Span::styled(app.status.model.clone(), plain));
+    }
+    let info: Vec<Vec<Span<'static>>> = vec![
+        vec![],
+        vec![
+            Span::styled("Rusty", Style::default().fg(RUST).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("  v{}", env!("CARGO_PKG_VERSION")), dim),
+        ],
+        vec![Span::styled("A coding agent that asks before it acts.", plain)],
+        vec![],
+        place,
+        vec![
+            Span::styled(
+                crate::app::permission_mode_description(effective_permission_mode(app)),
+                plain,
+            ),
+            Span::styled(" · shift+tab to change", dim),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    ];
+
+    let mut lines = vec![Line::from("")];
+    const MASCOT_W: usize = 19;
+    let beside = width >= 2 + MASCOT_W + 3 + 30;
+    if beside {
+        let room = width - (2 + MASCOT_W + 3);
+        let mut info = info;
+        let rows = mascot_rows();
+        info.resize(rows.len(), Vec::new());
+        for (row, text) in rows.into_iter().zip(info) {
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(row);
+            if !text.is_empty() {
+                spans.push(Span::raw("   "));
+                spans.extend(fit_spans(text, room));
+            }
+            lines.push(Line::from(spans));
+        }
+    } else {
+        for row in mascot_rows() {
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(row);
+            lines.push(Line::from(spans));
+        }
+        lines.push(Line::from(""));
+        for text in info.into_iter().filter(|t| !t.is_empty()) {
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(fit_spans(text, width.saturating_sub(2)));
+            lines.push(Line::from(spans));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("  Try", bold)));
+    for example in ["explain this codebase", "find the failing test and fix it"] {
+        lines.push(Line::from(fit_spans(
+            vec![
+                Span::raw("  "),
+                Span::styled("› ", key),
+                Span::styled(example, dim),
+            ],
+            width,
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("  Keys", bold)));
+    let keys: [(&str, &str); 6] = [
+        ("/", "commands"),
+        ("shift+tab", "ask first / accept edits / plan"),
+        ("ctrl+o", "show thinking"),
+        ("ctrl+e", "expand the last tool result"),
+        ("pgup/pgdn", "scroll"),
+        ("ctrl+c", "quit (twice)"),
+    ];
+    let cell = |k: &str, what: &str, pad: usize| {
+        vec![
+            Span::styled(format!("{k:<10}"), key),
+            Span::styled(format!("{what:<pad$}"), plain),
+        ]
+    };
+    if width >= 2 + 28 + 10 + 31 {
+        for pair in keys.chunks(2) {
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(cell(pair[0].0, pair[0].1, 18));
+            spans.extend(cell(pair[1].0, pair[1].1, 0));
+            lines.push(Line::from(spans));
+        }
+    } else {
+        for (k, what) in keys {
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(cell(k, what, 0));
+            lines.push(Line::from(fit_spans(spans, width)));
+        }
+    }
+    lines
 }
 
 fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
@@ -424,9 +564,9 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
     let width = inner.width as usize;
     let mut lines: Vec<Line> = Vec::new();
 
-    // Show mascot when chat is empty (fresh session, no messages yet)
-    if app.messages.is_empty() && !app.is_streaming {
-        lines.extend(mascot_lines());
+    // Start screen until the first message, hidden as soon as the user types.
+    if app.messages.is_empty() && !app.is_streaming && app.input.is_empty() {
+        lines.extend(start_screen_lines(app, width));
     }
 
     for msg in &app.messages {
@@ -1847,22 +1987,13 @@ fn draw_input(app: &AppState, area: Rect, buf: &mut Buffer) {
     Widget::render(&paragraph, inner, buf);
 }
 
-/// Compact token count (e.g. 1234 -> "1.2k", 123 -> "123").
-fn compact_tokens(n: u32) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
-}
-
+/// The status line under the input: folder and branch on the left; model,
+/// approval mode (with the key that changes it) and context used on the
+/// right, plus a working marker, the scroll hint and any update notice.
 fn draw_status(app: &AppState, area: Rect, buf: &mut Buffer) {
-    let separator_style = Style::default().fg(Color::DarkGray);
-    let muted_style = Style::default().fg(Color::Gray);
+    let dim = Style::default().fg(Color::Gray);
+    let sep = || Span::styled(" · ", Style::default().fg(Color::DarkGray));
 
-    // Context-window usage
     let context_window = app.status.context_window;
     let current_context = app.status.current_context_tokens;
     let usage_pct = if context_window > 0 {
@@ -1870,124 +2001,88 @@ fn draw_status(app: &AppState, area: Rect, buf: &mut Buffer) {
     } else {
         0
     };
-    let token_style = if usage_pct >= 90 {
+    let context_style = if usage_pct >= 90 {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
     } else if usage_pct >= 75 {
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD)
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
     } else {
-        muted_style
+        dim
     };
 
-    // State text and style
-    let state_text = if app.is_streaming { "streaming" } else { "ready" };
-    let state_style = if app.is_streaming {
-        Style::default().fg(Color::Green)
-    } else {
-        muted_style
-    };
-
-    // Scroll hint appears when the user has scrolled up, otherwise show the
-    // keyboard shortcut so users know scrollback exists.
-    let scroll_hint = if app.is_user_scrolled {
-        Span::styled("Shift+Up/Down ", Style::default().fg(Color::Yellow))
-    } else {
-        Span::styled("", Style::default())
-    };
-
-    let cwd_display = app
-        .working_dir
-        .as_deref()
-        .map(|d| {
-            let display = match std::env::var("HOME") {
-                Ok(home) => {
-                    let home_prefix = format!("{}/", home);
-                    match d.strip_prefix(&home_prefix) {
-                        Some(rel) => format!("~/{}", rel),
-                        None => d.to_string(),
-                    }
-                }
-                Err(_) => d.to_string(),
-            };
-            if display.len() > 24 {
-                let safe = display.floor_char_boundary(display.len() - 23);
-                format!("…{}", &display[safe..])
-            } else {
-                display
-            }
-        })
-        .unwrap_or_default();
-
-    // Left side: brand, model and context usage with actual numbers.
-    let mut left = vec![
-        Span::styled(
-            " rusty",
-            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" \u{2502} ", separator_style),
-        Span::styled(
-            format!("{} ", app.status.model),
-            Style::default().fg(Color::Cyan),
-        ),
-        Span::styled("\u{2502} ", separator_style),
-        Span::styled(
-            format!(
-                " ctx {}/{} ({}%) ",
-                compact_tokens(current_context),
-                compact_tokens(context_window),
-                usage_pct.min(999)
-            ),
-            token_style,
-        ),
-    ];
-    if app.status.cached_input_tokens > 0 {
-        left.push(Span::styled(
-            format!("cached {} ", compact_tokens(app.status.cached_input_tokens)),
-            muted_style,
-        ));
+    let mut right: Vec<Span<'static>> = Vec::new();
+    if app.is_user_scrolled {
+        right.push(Span::styled("shift+↑/↓ to scroll ", Style::default().fg(Color::Yellow)));
     }
-
-    // Right side: status, thinking level, plan mode, cwd, update.
-    let mut right = vec![
-        scroll_hint,
-        Span::styled(format!("{state_text} "), state_style),
-    ];
-    if let Some(level) = app.status.thinking_level {
-        right.push(Span::styled(
-            format!("think:{level} "),
-            Style::default().fg(Color::Gray),
-        ));
-    }
-    if app.plan_mode || app.permission_mode == rusty_core::PermissionMode::Plan {
-        right.push(Span::styled("plan ", Style::default().fg(Color::Yellow)));
-    }
-    if !cwd_display.is_empty() {
-        right.push(Span::styled(format!("{cwd_display} "), muted_style));
+    if app.is_streaming {
+        right.push(Span::styled("working ", Style::default().fg(Color::Green)));
     }
     if let Some(ver) = &app.update_available {
-        right.push(Span::styled(
-            format!("update {ver}"),
-            Style::default().fg(Color::Yellow),
-        ));
+        right.push(Span::styled(format!("update {ver} "), Style::default().fg(Color::Yellow)));
     }
+    if !app.status.model.is_empty() {
+        right.push(Span::styled(app.status.model.clone(), dim));
+        right.push(sep());
+    }
+    let mode = effective_permission_mode(app);
+    let mode_style = match mode {
+        rusty_core::PermissionMode::Plan => Style::default().fg(Color::Yellow),
+        rusty_core::PermissionMode::BypassPermissions => Style::default().fg(Color::Red),
+        _ => dim,
+    };
+    right.push(Span::styled(
+        crate::app::permission_mode_description(mode),
+        mode_style,
+    ));
+    right.push(Span::styled(" (shift+tab)", Style::default().fg(Color::DarkGray)));
+    right.push(sep());
+    right.push(Span::styled(
+        format!("{}% context ", usage_pct.min(999)),
+        context_style,
+    ));
 
-    // Build full line, right-padded so the right side is anchored.
-    let left_line = Line::from(left);
-    let right_line = Line::from(right);
-    let left_text = left_line.to_string();
-    let right_text = right_line.to_string();
     let width = area.width as usize;
-    let left_len = unicode_display_width(&left_text);
-    let right_len = unicode_display_width(&right_text);
+    let right_len: usize = right.iter().map(|s| unicode_display_width(&s.content)).sum();
+
+    // Left: folder (trimmed from the front if it doesn't fit) and branch.
+    let mut left: Vec<Span<'static>> = Vec::new();
+    let room = width.saturating_sub(right_len + 4);
+    if room > 4 {
+        let branch = app.git_branch.as_deref().map(|b| format!(" · {b}"));
+        let branch_len = branch.as_deref().map(unicode_display_width).unwrap_or(0);
+        let folder = app.working_dir.as_deref().map(tilde_path).unwrap_or_default();
+        let folder_room = room.saturating_sub(1 + branch_len);
+        let folder = if unicode_display_width(&folder) <= folder_room {
+            folder
+        } else if folder_room >= 2 {
+            let chars: Vec<char> = folder.chars().collect();
+            let mut tail = String::new();
+            let mut w = 0;
+            for c in chars.iter().rev() {
+                let cw = unicode_display_width(&c.to_string());
+                if w + cw + 1 > folder_room {
+                    break;
+                }
+                w += cw;
+                tail.insert(0, *c);
+            }
+            format!("…{tail}")
+        } else {
+            String::new()
+        };
+        left.push(Span::styled(format!(" {folder}"), dim));
+        if let Some(branch) = branch {
+            if unicode_display_width(&folder) + 1 + branch_len <= room {
+                left.push(Span::styled(branch, dim));
+            }
+        }
+    }
+    let left_len: usize = left.iter().map(|s| unicode_display_width(&s.content)).sum();
     let gap = width.saturating_sub(left_len + right_len);
 
-    let mut spans = left_line.spans;
-    spans.push(Span::styled(" ".repeat(gap), Style::default()));
-    spans.extend(right_line.spans);
-
-    let paragraph = Paragraph::new(Line::from(spans));
-    Widget::render(&paragraph, area, buf);
+    let mut spans = left;
+    spans.push(Span::raw(" ".repeat(gap)));
+    spans.extend(right);
+    Widget::render(Paragraph::new(Line::from(spans)), area, buf);
 }
 
 /// Create a centered rectangle with the given percentage width and fixed height.
@@ -3387,5 +3482,120 @@ mod permission_panel_tests {
         assert!(screen.contains("PgUp/PgDn to see the rest"));
         assert!(screen.contains("echo 59"), "clamped scroll shows the last line");
         assert!(screen.contains("1  Yes"), "choices stay visible");
+    }
+}
+
+#[cfg(test)]
+mod start_screen_tests {
+    use super::*;
+
+    fn app() -> AppState {
+        let mut app = AppState::default();
+        app.working_dir = Some("/work/proj".to_string());
+        app.git_branch = Some("main".to_string());
+        app.status.model = "mock-coder".to_string();
+        app.status.context_window = 200_000;
+        app
+    }
+
+    fn text(lines: &[Line<'static>]) -> String {
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn width_of(line: &Line<'static>) -> usize {
+        line.spans.iter().map(|s| unicode_display_width(&s.content)).sum()
+    }
+
+    fn status_text(app: &AppState, width: u16) -> String {
+        let area = Rect::new(0, 0, width, 1);
+        let mut buf = Buffer::empty(area);
+        draw_status(app, area, &mut buf);
+        (0..width).map(|x| buf[(x, 0)].symbol().to_string()).collect()
+    }
+
+    #[test]
+    fn start_screen_shows_where_you_are_and_how_to_start() {
+        let lines = start_screen_lines(&app(), 120);
+        let screen = text(&lines);
+        assert!(screen.contains(&format!("Rusty  v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(screen.contains("A coding agent that asks before it acts."));
+        assert!(screen.contains("/work/proj · main · mock-coder"));
+        assert!(screen.contains("Ask before changes · shift+tab to change"));
+        assert!(screen.contains("› explain this codebase"));
+        assert!(screen.contains("shift+tab ask first / accept edits / plan"));
+        assert!(screen.contains("ctrl+c    quit (twice)"));
+        assert!(screen.contains("╰─────────────────╯"), "whole mascot shown");
+        // Facts sit beside the mascot on a wide screen.
+        assert!(screen.contains("╮ │   Rusty"));
+    }
+
+    #[test]
+    fn start_screen_follows_the_mode() {
+        let mut a = app();
+        a.permission_mode = rusty_core::PermissionMode::AcceptEdits;
+        assert!(text(&start_screen_lines(&a, 120)).contains("Accept edits · shift+tab"));
+        a.plan_mode = true;
+        assert!(text(&start_screen_lines(&a, 120)).contains("Plan only · shift+tab"));
+    }
+
+    #[test]
+    fn start_screen_fits_narrow_terminals() {
+        let mut a = app();
+        a.working_dir = Some(format!("/work/{}", "deep/".repeat(20)));
+        for width in [30usize, 50, 60, 80, 120] {
+            let lines = start_screen_lines(&a, width);
+            for l in &lines {
+                assert!(width_of(l) <= width, "{width}: {:?}", l.to_string());
+            }
+        }
+        // Narrow: facts go under the mascot instead of beside it.
+        let screen = text(&start_screen_lines(&app(), 40));
+        assert!(!screen.contains("╮ │   Rusty"));
+        assert!(screen.contains("  Rusty  v"));
+    }
+
+    #[test]
+    fn start_screen_hides_once_typing_starts() {
+        let mut a = app();
+        let area = Rect::new(0, 0, 100, 30);
+        let mut buf = Buffer::empty(area);
+        draw_chat(&mut a, area, &mut buf);
+        let shown: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(shown.contains("A coding agent that asks before it acts."));
+
+        a.input = "h".to_string();
+        let mut buf = Buffer::empty(area);
+        draw_chat(&mut a, area, &mut buf);
+        let shown: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(!shown.contains("A coding agent that asks before it acts."));
+    }
+
+    #[test]
+    fn status_line_shows_folder_branch_model_mode_and_context() {
+        let mut a = app();
+        a.status.current_context_tokens = 50_000;
+        let s = status_text(&a, 100);
+        assert!(s.starts_with(" /work/proj · main "), "{s:?}");
+        assert!(s.trim_end().ends_with("mock-coder · Ask before changes (shift+tab) · 25% context"), "{s:?}");
+
+        a.is_streaming = true;
+        assert!(status_text(&a, 100).contains("working mock-coder"));
+    }
+
+    #[test]
+    fn status_line_trims_a_long_folder_from_the_front() {
+        let mut a = app();
+        a.working_dir = Some(format!("/work/{}end", "deep/".repeat(30)));
+        let s = status_text(&a, 90);
+        assert!(s.starts_with(" …"), "{s:?}");
+        assert!(s.contains("deep/end · main"), "{s:?}");
+        assert!(s.contains("25% context") || s.contains("0% context"));
+        // Too narrow for the left side at all: the right side still shows.
+        let s = status_text(&a, 50);
+        assert!(s.contains("Ask before changes"), "{s:?}");
     }
 }
