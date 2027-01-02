@@ -25,11 +25,11 @@ Rusty classifies bash commands to determine permission requirements automaticall
 
 These commands run without asking:
 
-**File inspection:** `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `file`, `stat`, `du`, `diff`, `tree` (without `-o`), `find` (without `-exec`, `-ok`, `-delete`, `-fprint` or `-fls`), `sed` (without `-i`)
+**File inspection:** `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `file`, `stat`, `du`, `diff`, `tree` (without `-o`), `find` (without `-exec`, `-ok`, `-delete`, `-fprint` or `-fls`), `sed` (when its script only prints or edits the text stream: no `e`, `w`, `W`, `r` or `R`, no `-i` or `-f`), `sort` (without `-o` or `--compress-program`)
 
-**Git read operations:** `git status`, `git log`, `git diff`, `git show` and `git blame` (without `--output`); `git branch` and `git tag` when listing; `git remote`, `git remote -v`, `git remote show` and `git remote get-url`
+**Git read operations:** `git status`, `git log`, `git diff`, `git show` and `git blame` (without `--output`, `--upload-pack`, `--receive-pack`, `--exec`, or `grep -O`); `git branch` and `git tag` when listing; `git remote`, `git remote -v`, `git remote show` and `git remote get-url`
 
-**Project info:** `cargo tree`, `cargo metadata`, `cargo fmt --check`, `npm list`, `npm view`, `npm config list`, `pip list`, `pip show`
+**Project info:** `cargo metadata --no-deps`, `cargo fmt --check`, `npm list`, `npm view`, `npm config list` (without `--json`), `pip list`, `pip show`
 
 **System info:** `uname`, `whoami`, `pwd`, `which`, `date`
 
@@ -41,9 +41,9 @@ These commands ask first in `default` and `accept-edits` mode:
 
 **File operations:** `rm`, `mv`, `cp`, `chmod`, `chown`, `mkdir`, `touch`
 
-**Build, test and packages:** `cargo check`, `cargo clippy`, `cargo test`, `cargo build`, `cargo run`, `npm test`, `npm install`, `npx`, `pip install`, `cargo install`. Commands that compile a project run its build scripts and macros, so they ask like any other code.
+**Build, test and packages:** `cargo check`, `cargo clippy`, `cargo test`, `cargo tree`, `cargo metadata`, `cargo build`, `cargo run`, `npm test`, `npm install`, `npx`, `pip install`, `cargo install`. Commands that compile a project run its build scripts and macros, and `cargo tree` and `cargo metadata` can call a rustc wrapper set in the project's cargo config, so they ask like any other code.
 
-**Writes through options:** `git diff --output`, `git archive`, creating or deleting branches, tags and remotes, `npm version <x>`, `npm config set`
+**Writes through options:** `git diff --output`, `git archive`, creating or deleting branches, tags and remotes, `npm version <x>`, `npm config get`/`set`, `sed` scripts with `e`, `w` or `W`, `sort --compress-program`, and git's `--upload-pack`, `--receive-pack`, `--exec` and `grep -O`
 
 **Execution:** `ssh`, `curl`, `wget`, `python`, `node`, `env`, `eval`, `source`, `xargs`
 

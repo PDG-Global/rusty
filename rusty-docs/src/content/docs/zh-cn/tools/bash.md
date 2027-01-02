@@ -25,11 +25,11 @@ Rusty 会对 bash 命令进行分类，以自动判定权限要求。
 
 这些命令无需询问即可运行：
 
-**文件检查：** `ls`、`cat`、`head`、`tail`、`wc`、`grep`、`rg`、`file`、`stat`、`du`、`diff`、`tree`（不带 `-o`）、`find`（不带 `-exec`、`-ok`、`-delete`、`-fprint` 或 `-fls`）、`sed`（不带 `-i`）
+**文件检查：** `ls`、`cat`、`head`、`tail`、`wc`、`grep`、`rg`、`file`、`stat`、`du`、`diff`、`tree`（不带 `-o`）、`find`（不带 `-exec`、`-ok`、`-delete`、`-fprint` 或 `-fls`）、`sed`（脚本只打印或编辑文本流：没有 `e`、`w`、`W`、`r` 或 `R`，也不带 `-i` 或 `-f`）、`sort`（不带 `-o` 或 `--compress-program`）
 
-**Git 读操作：** `git status`、`git log`、`git diff`、`git show` 和 `git blame`（不带 `--output`）；列出用法的 `git branch` 和 `git tag`；`git remote`、`git remote -v`、`git remote show` 和 `git remote get-url`
+**Git 读操作：** `git status`、`git log`、`git diff`、`git show` 和 `git blame`（不带 `--output`、`--upload-pack`、`--receive-pack`、`--exec` 或 `grep -O`）；列出用法的 `git branch` 和 `git tag`；`git remote`、`git remote -v`、`git remote show` 和 `git remote get-url`
 
-**项目信息：** `cargo tree`、`cargo metadata`、`cargo fmt --check`、`npm list`、`npm view`、`npm config list`、`pip list`、`pip show`
+**项目信息：** `cargo metadata --no-deps`、`cargo fmt --check`、`npm list`、`npm view`、`npm config list`（不带 `--json`）、`pip list`、`pip show`
 
 **系统信息：** `uname`、`whoami`、`pwd`、`which`、`date`
 
@@ -41,9 +41,9 @@ Rusty 会对 bash 命令进行分类，以自动判定权限要求。
 
 **文件操作：** `rm`、`mv`、`cp`、`chmod`、`chown`、`mkdir`、`touch`
 
-**构建、测试与包管理：** `cargo check`、`cargo clippy`、`cargo test`、`cargo build`、`cargo run`、`npm test`、`npm install`、`npx`、`pip install`、`cargo install`。编译项目的命令会运行项目的构建脚本和宏，因此和其他代码一样需要询问。
+**构建、测试与包管理：** `cargo check`、`cargo clippy`、`cargo test`、`cargo tree`、`cargo metadata`、`cargo build`、`cargo run`、`npm test`、`npm install`、`npx`、`pip install`、`cargo install`。编译项目的命令会运行项目的构建脚本和宏，`cargo tree` 和 `cargo metadata` 也可能调用项目 cargo 配置中设置的 rustc 包装程序，因此和其他代码一样需要询问。
 
-**通过选项写入：** `git diff --output`、`git archive`、创建或删除分支、标签和远程仓库、`npm version <x>`、`npm config set`
+**通过选项写入：** `git diff --output`、`git archive`、创建或删除分支、标签和远程仓库、`npm version <x>`、`npm config get`/`set`、带 `e`、`w` 或 `W` 的 `sed` 脚本、`sort --compress-program`，以及 git 的 `--upload-pack`、`--receive-pack`、`--exec` 和 `grep -O`
 
 **执行：** `ssh`、`curl`、`wget`、`python`、`node`、`env`、`eval`、`source`、`xargs`
 

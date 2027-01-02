@@ -72,11 +72,11 @@ The bash tool uses `classify_bash_command()` to decide whether a command is read
 These run without asking. Outside bypass mode, the check for paths outside the working directory still applies to them.
 
 - `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `diff`, `stat`, `du`, `pwd`, `which`, `whoami`, `date`, `uname`
-- `find` without `-exec`, `-ok`, `-delete`, `-fprint` or `-fls`; `sed` without `-i` or `w`; `sort` without `-o`; `tree` without `-o`; `uniq` without an output file
-- `git status`, `git log`, `git diff`, `git show`, `git blame` and other git read commands, as long as they have no `--output` option
+- `find` without `-exec`, `-ok`, `-delete`, `-fprint` or `-fls`; `sed` whose script only prints or edits the text stream (no `e`, `w`, `W`, `r` or `R` command or flag, no `-i` or `-f`); `sort` without `-o` or `--compress-program`; `tree` without `-o`; `uniq` without an output file
+- `git status`, `git log`, `git diff`, `git show`, `git blame` and other git read commands, as long as they have no `--output`, `--upload-pack`, `--receive-pack` or `--exec` option (and, for `git grep`, no `-O`)
 - `git branch` and `git tag` in their listing forms (`-a`, `-v`, `--list`, `--contains` and so on), and `git remote` bare, with `-v`, `show` or `get-url`
-- `cargo tree`, `cargo metadata`, `cargo version`, `cargo search`, `cargo locate-project`, `cargo verify-project`, `cargo fmt --check`
-- `npm list`, `npm view`, a bare `npm version`, `npm config list`, `pip list`, `pip show`, `docker ps`, `docker logs`
+- `cargo metadata --no-deps`, `cargo version`, `cargo search`, `cargo locate-project`, `cargo verify-project`, `cargo fmt --check`
+- `npm list`, `npm view`, a bare `npm version`, `npm config list` without `--json`, `pip list`, `pip show`, `docker ps`, `docker logs`
 - Pipelines and chains (`|`, `&&`, `;`) where every command is read-only
 
 ### Commands That Ask
@@ -84,10 +84,12 @@ These run without asking. Outside bypass mode, the check for paths outside the w
 These need approval in `default` and `accept-edits` mode:
 
 - `git commit`, `git push`, `git checkout`, and any git command with `-C`, `--git-dir` or `--work-tree`
-- `git diff --output=…` and other git commands with `--output`, `git archive`, and creating, renaming or deleting branches, tags and remotes
+- `git diff --output=…` and other git commands with `--output`, git commands with `--upload-pack`, `--receive-pack` or `--exec`, `git grep -O`, `git archive`, and creating, renaming or deleting branches, tags and remotes
 - `rm`, `mv`, `cp`, `mkdir`, `touch`
 - `cargo check`, `cargo clippy`, `cargo test`, `cargo doc`, `cargo build`, `cargo run`: compiling runs the project's build scripts and proc macros, which is project code
-- `npx`, `npm install`, `npm test`, `npm version <x>`, `npm config get`/`set`, `pip install`
+- `cargo tree` and `cargo metadata` (without `--no-deps`): they can call a rustc wrapper set in the project's cargo config
+- `sed` scripts with `e`, `w`, `W`, `r` or `R`, `sed -i`, `sed -f`, and `sort --compress-program`
+- `npx`, `npm install`, `npm test`, `npm version <x>`, `npm config get`/`set`, `npm config list --json`, `pip install`
 - `curl`, `ssh`, `python`, `node`, and anything else not on the read-only list
 - `env`, `printenv`, `eval`, `source`, `xargs`, `tee`
 - Any command with a redirect (`>`), a heredoc, command substitution (`$(...)`, backticks), globs, variables or `..`
