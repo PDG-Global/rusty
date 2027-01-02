@@ -489,6 +489,38 @@ pub struct PermissionPromptState {
     /// `PROMPT_ARM_DELAY` after this, so keys typed ahead (the next message,
     /// Enter) can't approve something the user hasn't seen.
     pub first_drawn: std::cell::Cell<Option<Instant>>,
+    /// What the user is typing after picking "No, tell Rusty what to do
+    /// instead", and the cursor in it (a byte offset). `None` while the
+    /// choices have focus.
+    pub feedback: Option<String>,
+    pub feedback_cursor: usize,
+}
+
+/// Longest instruction the "tell Rusty what to do instead" field accepts.
+pub const PROMPT_FEEDBACK_MAX_CHARS: usize = 2000;
+
+/// Starts the denial reason when the user says no and types what to do instead.
+const FEEDBACK_DENIAL_PREFIX: &str = "the user said no and told you what to do instead: ";
+
+/// The denial reason sent to the model when the user says no and types what
+/// to do instead. An empty instruction is a plain no.
+pub fn feedback_denial(text: &str) -> PermissionDecision {
+    let text = text.trim();
+    if text.is_empty() {
+        PermissionDecision::Deny("User denied".into())
+    } else {
+        PermissionDecision::Deny(format!("{FEEDBACK_DENIAL_PREFIX}{text}"))
+    }
+}
+
+/// Whether a tool's output is the user turning it down at the prompt, and if
+/// so what they said to do instead. Denials by rules or plan mode are not.
+pub fn user_denial(output: &str) -> Option<Option<&str>> {
+    let reason = output.trim().strip_prefix("Permission denied: ")?;
+    match reason {
+        "User denied" | "User cancelled" => Some(None),
+        _ => reason.strip_prefix(FEEDBACK_DENIAL_PREFIX).map(Some),
+    }
 }
 
 /// How long after a permission prompt appears before keys can approve it.
@@ -514,7 +546,25 @@ impl PermissionPromptState {
             preview_scroll: 0,
             preview_max_scroll: std::cell::Cell::new(0),
             first_drawn: std::cell::Cell::new(None),
+            feedback: None,
+            feedback_cursor: 0,
         }
+    }
+
+    /// Insert text into the feedback field at the cursor, up to
+    /// `PROMPT_FEEDBACK_MAX_CHARS`. Control characters and line breaks
+    /// become spaces so the field stays one instruction.
+    pub fn insert_feedback(&mut self, text: &str) {
+        let Some(buf) = self.feedback.as_mut() else { return };
+        let room = PROMPT_FEEDBACK_MAX_CHARS.saturating_sub(buf.chars().count());
+        let clean: String = text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(room)
+            .collect();
+        let at = self.feedback_cursor.min(buf.len());
+        buf.insert_str(at, &clean);
+        self.feedback_cursor = at + clean.len();
     }
 
     /// Whether approving keys are accepted at `now`: the prompt has been on
@@ -573,7 +623,7 @@ pub fn permission_options(request: &PermissionRequest) -> Vec<(PromptChoice, Str
             ));
         }
     }
-    options.push((PromptChoice::Deny, "No".to_string()));
+    options.push((PromptChoice::Deny, "No, tell Rusty what to do instead".to_string()));
     options
 }
 
@@ -1193,6 +1243,10 @@ pub struct AppState {
     last_key_time: Option<Instant>,
     /// Whether we're currently in paste mode (rapid input detected)
     pub paste_mode: bool,
+    /// Tool name and arguments of each tool turned down at the prompt this
+    /// turn, oldest first. A denied tool never starts, so its row is
+    /// labelled from here.
+    pub denied_prompt_tools: Vec<(String, String)>,
     /// Absolute line index where the viewport starts (None = auto-scroll to bottom)
     pub scroll_anchor: Option<usize>,
     /// True when user has manually scrolled away from the bottom
@@ -1445,6 +1499,7 @@ impl Default for AppState {
             sidebar: crate::sidebar::SidebarState::default(),
             last_key_time: None,
             paste_mode: false,
+            denied_prompt_tools: Vec::new(),
             scroll_anchor: None,
             is_user_scrolled: false,
             model_switch_requested: None,
@@ -1586,6 +1641,62 @@ impl AppState {
         // If permission prompt is active, handle it exclusively
         let in_paste = self.paste_mode;
         if let Some(ref mut prompt) = self.permission_prompt {
+            // Typing what Rusty should do instead. Nothing here can approve, so
+            // the arm delay doesn't apply; Enter sends the denial.
+            if let Some(text) = prompt.feedback.as_mut() {
+                let cur = prompt.feedback_cursor.min(text.len());
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let mut submit = false;
+                match key.code {
+                    // A line break inside a paste burst is part of the text.
+                    KeyCode::Enter if in_paste => prompt.insert_feedback(" "),
+                    KeyCode::Enter => submit = true,
+                    KeyCode::Esc => {
+                        prompt.feedback = None;
+                        prompt.feedback_cursor = 0;
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        text.clear();
+                        prompt.feedback_cursor = 0;
+                    }
+                    KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                        prompt.insert_feedback(c.encode_utf8(&mut [0; 4]));
+                    }
+                    KeyCode::Backspace => {
+                        if let Some((i, _)) = text[..cur].char_indices().next_back() {
+                            text.replace_range(i..cur, "");
+                            prompt.feedback_cursor = i;
+                        }
+                    }
+                    KeyCode::Delete => {
+                        if let Some(c) = text[cur..].chars().next() {
+                            text.replace_range(cur..cur + c.len_utf8(), "");
+                        }
+                    }
+                    KeyCode::Left => {
+                        prompt.feedback_cursor =
+                            text[..cur].char_indices().next_back().map_or(0, |(i, _)| i);
+                    }
+                    KeyCode::Right => {
+                        prompt.feedback_cursor =
+                            text[cur..].chars().next().map_or(cur, |c| cur + c.len_utf8());
+                    }
+                    KeyCode::Home => prompt.feedback_cursor = 0,
+                    KeyCode::End => prompt.feedback_cursor = text.len(),
+                    _ => {}
+                }
+                if submit {
+                    let decision = feedback_denial(prompt.feedback.as_deref().unwrap_or(""));
+                    if let Some(respond) = prompt.respond.take() {
+                        let _ = respond.send(decision);
+                    }
+                    self.denied_prompt_tools
+                        .push((prompt.request.tool_name.clone(), prompt.request.raw_input.clone()));
+                    self.permission_prompt = None;
+                }
+                self.needs_redraw = true;
+                return;
+            }
             // Keys that can approve are ignored until the prompt has been visible
             // for a moment and while keys arrive as a paste burst. Denying and
             // scrolling always work.
@@ -1635,6 +1746,14 @@ impl AppState {
                 }
                 _ => None, // Ignore other keys during prompt
             };
+            let by_pick = matches!(key.code, KeyCode::Enter | KeyCode::Char('1'..='9'));
+            if choice == Some(PromptChoice::Deny) && by_pick {
+                prompt.feedback = Some(String::new());
+                prompt.feedback_cursor = 0;
+                prompt.selected = prompt.options.len() - 1;
+                self.needs_redraw = true;
+                return;
+            }
             if let Some(choice) = choice {
                 let decision = match choice {
                     PromptChoice::Once => PermissionDecision::AllowOnce,
@@ -1648,6 +1767,10 @@ impl AppState {
                 };
                 if let Some(respond) = prompt.respond.take() {
                     let _ = respond.send(decision);
+                }
+                if choice == PromptChoice::Deny {
+                    self.denied_prompt_tools
+                        .push((prompt.request.tool_name.clone(), prompt.request.raw_input.clone()));
                 }
                 self.permission_prompt = None;
             }
@@ -2506,7 +2629,22 @@ impl AppState {
     /// Handle terminal bracketed paste event (from crossterm Event::Paste).
     /// This is called when the terminal sends paste events via bracketed paste mode.
     pub fn handle_bracketed_paste(&mut self, text: String) {
+        if let Some(prompt) = self.permission_prompt.as_mut() {
+            // A paste goes into the "what to do instead" field when it's open,
+            // and never reaches the choices.
+            if prompt.feedback.is_some() {
+                prompt.insert_feedback(&sanitize_paste_text(&text));
+                self.needs_redraw = true;
+            }
+            return;
+        }
         self.handle_paste_text(&text, None);
+    }
+
+    /// Whether a bracketed paste should be taken now even though a reply is
+    /// streaming: the permission prompt's feedback field is open.
+    pub fn accepts_paste_while_streaming(&self) -> bool {
+        self.permission_prompt.as_ref().is_some_and(|p| p.feedback.is_some())
     }
 
     /// Check if the current input is a slash command (starts with /)
@@ -2667,6 +2805,7 @@ impl AppState {
         self.streaming_tool_blocks.clear();
         self.thinking_text.clear();
         self.pending_tools.clear();
+        self.denied_prompt_tools.clear();
         self.is_streaming = false;
         self.is_thinking = false;
         self.thinking_expanded = false;
@@ -2724,6 +2863,7 @@ impl AppState {
         self.streaming_tool_blocks.clear();
         self.thinking_text.clear();
         self.pending_tools.clear();
+        self.denied_prompt_tools.clear();
         self.is_streaming = false;
         self.is_thinking = false;
         self.thinking_expanded = false;
@@ -2770,6 +2910,19 @@ impl AppState {
     }
 
     pub fn tool_finished(&mut self, name: &str, is_error: bool, output: &str) {
+        // A denied tool finishes without having started: give it a row of its
+        // own, labelled from the prompt that was just answered.
+        let started = self
+            .streaming_tool_blocks
+            .iter()
+            .any(|b| b.name == name && b.status == ToolStatus::Running);
+        if !started {
+            let args = match self.denied_prompt_tools.iter().position(|(t, _)| t == name) {
+                Some(i) => self.denied_prompt_tools.remove(i).1,
+                None => String::new(),
+            };
+            self.tool_started(name, &args);
+        }
         let label = format_tool_label(name, &self.pending_tools.iter().find(|t| t.name == name).map(|t| t.arguments.clone()).unwrap_or_default());
         let symbol = if is_error { "\u{2717}" } else { "\u{2713}" };
         let summary = tool_output_summary(name, output, is_error);
@@ -3579,6 +3732,155 @@ mod tests {
             s.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             assert!(rx.try_recv().is_err());
             assert!(s.permission_prompt.is_some());
+        }
+
+        fn type_text(s: &mut AppState, text: &str) {
+            for c in text.chars() {
+                press(s, KeyCode::Char(c));
+            }
+        }
+
+        fn feedback(s: &AppState) -> Option<&str> {
+            s.permission_prompt.as_ref().and_then(|p| p.feedback.as_deref())
+        }
+
+        #[test]
+        fn picking_no_opens_the_feedback_field_and_enter_sends_it() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo test"}"#);
+            press(&mut s, KeyCode::Char('4'));
+            assert_eq!(feedback(&s), Some(""));
+            assert!(rx.try_recv().is_err(), "opening the field must not answer");
+            // Letters that approve elsewhere are just text here.
+            type_text(&mut s, "yes, 1 and d: use nextest");
+            assert_eq!(feedback(&s), Some("yes, 1 and d: use nextest"));
+            press(&mut s, KeyCode::Enter);
+            match rx.try_recv().unwrap() {
+                PermissionDecision::Deny(reason) => {
+                    assert!(reason.contains("told you what to do instead: yes, 1 and d: use nextest"), "{reason}");
+                }
+                other => panic!("expected a denial, got {other:?}"),
+            }
+            assert!(s.permission_prompt.is_none());
+        }
+
+        #[test]
+        fn enter_on_highlighted_no_opens_the_field() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"a && b"}"#);
+            press(&mut s, KeyCode::Down);
+            press(&mut s, KeyCode::Enter);
+            assert_eq!(feedback(&s), Some(""));
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[test]
+        fn empty_feedback_is_a_plain_no() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"a && b"}"#);
+            press(&mut s, KeyCode::Char('2'));
+            type_text(&mut s, "   ");
+            press(&mut s, KeyCode::Enter);
+            assert_eq!(rx.try_recv().unwrap(), PermissionDecision::Deny("User denied".into()));
+        }
+
+        #[test]
+        fn esc_in_the_field_goes_back_to_the_choices() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo test"}"#);
+            press(&mut s, KeyCode::Char('4'));
+            type_text(&mut s, "wait");
+            press(&mut s, KeyCode::Esc);
+            assert_eq!(feedback(&s), None);
+            assert!(rx.try_recv().is_err());
+            // Back on the choices, the keys mean what they did before.
+            press(&mut s, KeyCode::Char('1'));
+            assert_eq!(rx.try_recv().unwrap(), PermissionDecision::AllowOnce);
+        }
+
+        #[test]
+        fn n_and_esc_still_say_no_in_one_key() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo test"}"#);
+            press(&mut s, KeyCode::Char('n'));
+            assert_eq!(rx.try_recv().unwrap(), PermissionDecision::Deny("User denied".into()));
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo test"}"#);
+            press(&mut s, KeyCode::Esc);
+            assert_eq!(rx.try_recv().unwrap(), PermissionDecision::Deny("User cancelled".into()));
+        }
+
+        #[test]
+        fn feedback_field_edits_by_character() {
+            let (mut s, _rx) = state_with_prompt("bash", r#"{"command":"cargo test"}"#);
+            press(&mut s, KeyCode::Char('4'));
+            type_text(&mut s, "héllo");
+            for _ in 0..3 {
+                press(&mut s, KeyCode::Left);
+            }
+            press(&mut s, KeyCode::Backspace); // removes the multi-byte é
+            assert_eq!(feedback(&s), Some("hllo"));
+            press(&mut s, KeyCode::Home);
+            press(&mut s, KeyCode::Delete);
+            press(&mut s, KeyCode::End);
+            type_text(&mut s, "!");
+            assert_eq!(feedback(&s), Some("llo!"));
+            s.last_key_time = None;
+            s.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+            assert_eq!(feedback(&s), Some(""));
+        }
+
+        #[test]
+        fn enter_in_a_paste_burst_does_not_send() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo test"}"#);
+            press(&mut s, KeyCode::Char('4'));
+            type_text(&mut s, "one");
+            s.last_key_time = Some(Instant::now());
+            s.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(rx.try_recv().is_err());
+            assert_eq!(feedback(&s), Some("one "));
+        }
+
+        #[test]
+        fn bracketed_paste_fills_the_field_only_when_open() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo test"}"#);
+            assert!(!s.accepts_paste_while_streaming());
+            s.handle_bracketed_paste("1\n".to_string());
+            assert!(rx.try_recv().is_err(), "a paste must never answer the prompt");
+            assert!(s.input.is_empty());
+            press(&mut s, KeyCode::Char('4'));
+            assert!(s.accepts_paste_while_streaming());
+            s.handle_bracketed_paste("run\nthe linter".to_string());
+            let text = feedback(&s).unwrap();
+            assert!(text.starts_with("run") && text.ends_with("the linter") && !text.contains('\n'), "{text:?}");
+        }
+
+        #[test]
+        fn a_tool_denied_at_the_prompt_gets_its_own_labelled_row() {
+            let (mut s, _rx) = state_with_prompt("bash", r#"{"command":"cargo fmt"}"#);
+            press(&mut s, KeyCode::Char('4'));
+            type_text(&mut s, "skip it");
+            press(&mut s, KeyCode::Enter);
+            s.tool_finished(
+                "bash",
+                true,
+                "Permission denied: the user said no and told you what to do instead: skip it",
+            );
+            let b = s.streaming_tool_blocks.last().expect("a row for the denied tool");
+            assert_eq!(b.display_label, "Bash(cargo fmt)");
+            assert_eq!(b.status, ToolStatus::Error);
+            assert_eq!(user_denial(&b.full_output), Some(Some("skip it")));
+            assert!(s.denied_prompt_tools.is_empty());
+            assert!(!s.streaming_text.contains("Bash()"), "{}", s.streaming_text);
+        }
+
+        #[test]
+        fn approving_does_not_leave_a_label_behind() {
+            let (mut s, _rx) = state_with_prompt("bash", r#"{"command":"cargo fmt"}"#);
+            press(&mut s, KeyCode::Char('1'));
+            assert!(s.denied_prompt_tools.is_empty());
+        }
+
+        #[test]
+        fn feedback_is_capped() {
+            let (mut s, _rx) = state_with_prompt("bash", r#"{"command":"cargo test"}"#);
+            press(&mut s, KeyCode::Char('4'));
+            s.handle_bracketed_paste("x".repeat(PROMPT_FEEDBACK_MAX_CHARS + 50));
+            assert_eq!(feedback(&s).unwrap().chars().count(), PROMPT_FEEDBACK_MAX_CHARS);
         }
 
         fn choices(tool: &str, args: &str) -> Vec<PromptChoice> {

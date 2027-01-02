@@ -1292,8 +1292,16 @@ fn render_tool_block(block: &ToolBlock, lines: &mut Vec<Line<'static>>, width: u
         ToolStatus::Error => ("✗", Style::default().fg(ERR_RED)),
     };
     let (name, target) = split_tool_label(&block.display_label);
-    let is_bash_error = block.status == ToolStatus::Error && block.name == "bash";
-    let meta = if is_bash_error {
+    let denial = if block.status == ToolStatus::Error {
+        crate::app::user_denial(&block.full_output)
+    } else {
+        None
+    };
+    let is_bash_error =
+        block.status == ToolStatus::Error && block.name == "bash" && denial.is_none();
+    let meta = if denial.is_some() {
+        "you said no".to_string()
+    } else if is_bash_error {
         bash_exit_code(&block.full_output)
             .map(|code| format!("exit {code}"))
             .unwrap_or_else(|| "failed".to_string())
@@ -1363,6 +1371,17 @@ fn render_tool_block(block: &ToolBlock, lines: &mut Vec<Line<'static>>, width: u
                     format!("{detail_indent}… {more} more {noun} · ctrl+e to see all"),
                     Style::default().fg(MUTED),
                 )));
+            }
+        }
+        ToolStatus::Error if denial.is_some() => {
+            if let Some(Some(instead)) = denial {
+                for wline in wrap_text(
+                    &format!("{detail_indent}instead: {}", visible_text(instead)),
+                    width,
+                    "               ",
+                ) {
+                    lines.push(Line::from(Span::styled(wline, Style::default().fg(MUTED))));
+                }
             }
         }
         ToolStatus::Error => {
@@ -3456,13 +3475,78 @@ pub(crate) fn permission_panel(
             foot.push(Line::from(Span::raw(text)));
         }
     }
+    if let Some(text) = &prompt.feedback {
+        feedback_field(&mut foot, text, prompt.feedback_cursor, width);
+        foot.push(Line::from(""));
+        foot.push(Line::from(Span::styled(
+            " enter send · empty enter just says no · esc back to the choices",
+            dim,
+        )));
+        return PermissionPanel { head, body, foot };
+    }
     foot.push(Line::from(""));
-    let mut hint = format!(" ↑↓ choose · enter confirm · 1–{} · esc no", prompt.options.len());
+    let mut hint =
+        format!(" ↑↓ choose · enter confirm · 1–{} · n or esc no", prompt.options.len());
     if req.tool_name == "bash" && !prompt.can_remember() {
         hint.push_str(" · commands with ; | && $( ) or redirects always ask");
     }
     foot.push(Line::from(Span::styled(hint, dim)));
     PermissionPanel { head, body, foot }
+}
+
+/// The "what to do instead" field under the choices: an accent `›`, the
+/// text wrapped to the panel, and a block cursor. Empty, it shows a hint.
+fn feedback_field(foot: &mut Vec<Line<'static>>, text: &str, cursor: usize, width: u16) {
+    const INDENT: &str = "      ";
+    let accent = Style::default().fg(PROMPT_ACCENT).add_modifier(Modifier::BOLD);
+    let cursor_style = Style::default().fg(Color::Black).bg(Color::White);
+    let inner = (width as usize).saturating_sub(INDENT.len() + 3).max(1);
+    if text.is_empty() {
+        foot.push(Line::from(vec![
+            Span::raw(INDENT),
+            Span::styled("› ", accent),
+            Span::styled(" ", cursor_style),
+            Span::styled(
+                "what should Rusty do instead?",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+        return;
+    }
+    // Invisible characters show as `·`, one cell each, so the cursor stays put.
+    let cursor_char = text[..cursor.min(text.len())].chars().count();
+    let chars: Vec<char> =
+        text.chars().map(|c| if is_hidden_char(c) { '·' } else { c }).collect();
+    let mut start = 0;
+    let mut first = true;
+    loop {
+        let end = (start + inner).min(chars.len());
+        let mut spans = vec![
+            Span::raw(INDENT),
+            if first { Span::styled("› ", accent) } else { Span::raw("  ") },
+        ];
+        let line: String = chars[start..end].iter().collect();
+        if (start..end).contains(&cursor_char) {
+            let at = cursor_char - start;
+            let before: String = chars[start..start + at].iter().collect();
+            let under: String = chars[start + at].to_string();
+            let after: String = chars[start + at + 1..end].iter().collect();
+            spans.push(Span::styled(before, Style::default().fg(Color::White)));
+            spans.push(Span::styled(under, cursor_style));
+            spans.push(Span::styled(after, Style::default().fg(Color::White)));
+        } else {
+            spans.push(Span::styled(line, Style::default().fg(Color::White)));
+            if cursor_char == chars.len() && end == chars.len() {
+                spans.push(Span::styled(" ", cursor_style));
+            }
+        }
+        foot.push(Line::from(spans));
+        if end >= chars.len() {
+            break;
+        }
+        start = end;
+        first = false;
+    }
 }
 
 /// Draw the permission prompt in the input's place: an accent rule on top,
@@ -3598,8 +3682,8 @@ fn draw_slash_menu(ac: &AutocompleteState, area: Rect, buf: &mut Buffer) {
     if area.height == 0 || ac.matches.is_empty() {
         return;
     }
-    let rows = (area.height - 1) as usize;
-    let selected = ac.selected.min(ac.matches.len() - 1);
+    let rows = area.height.saturating_sub(1) as usize;
+    let selected = ac.selected.min(ac.matches.len().saturating_sub(1));
     // Keep the highlighted command in view.
     let first = (selected + 1).saturating_sub(rows.max(1));
     let name_w = ac.matches.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0) + 4;
@@ -3638,7 +3722,7 @@ fn draw_slash_menu(ac: &AutocompleteState, area: Rect, buf: &mut Buffer) {
     }
     buf.set_line(
         area.x,
-        area.y + area.height - 1,
+        area.y + area.height.saturating_sub(1),
         &Line::from(fit_spans(vec![Span::styled(hint, Style::default().fg(MUTED))], width)),
         area.width,
     );
@@ -3716,6 +3800,55 @@ mod permission_panel_tests {
             assert_eq!(visible_text(&c.to_string()), esc, "{:x}", c as u32);
         }
         assert_eq!(visible_text("naïve 日本 ok"), "naïve 日本 ok");
+    }
+
+    #[test]
+    fn no_option_offers_to_say_what_to_do_instead() {
+        let p = prompt("bash", serde_json::json!({ "command": "cargo test" }));
+        let foot = text(&permission_panel(&p, 80, None).foot);
+        assert!(foot.contains("4  No, tell Rusty what to do instead"), "{foot}");
+        assert!(foot.contains("n or esc no"), "{foot}");
+    }
+
+    #[test]
+    fn feedback_field_shows_a_hint_then_the_text_wrapped() {
+        let mut p = prompt("bash", serde_json::json!({ "command": "cargo test" }));
+        p.selected = 3;
+        p.feedback = Some(String::new());
+        let foot = text(&permission_panel(&p, 80, None).foot);
+        assert!(foot.contains("› " ) && foot.contains("what should Rusty do instead?"), "{foot}");
+        assert!(foot.contains("enter send · empty enter just says no · esc back to the choices"), "{foot}");
+
+        let long = "run only the parser tests, then stop and show me the failures ".repeat(2);
+        p.feedback = Some(long.clone());
+        p.feedback_cursor = long.len();
+        let panel = permission_panel(&p, 40, None);
+        let field: Vec<String> = panel
+            .foot
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .filter(|l| l.starts_with("      "))
+            .collect();
+        assert!(field.len() > 2, "{field:#?}");
+        assert!(field.iter().all(|l| l.chars().count() <= 40), "{field:#?}");
+        let joined: String = field.iter().map(|l| l.chars().skip(8).collect::<String>().trim_end().to_string()).collect::<Vec<_>>().join("");
+        assert!(joined.replace(' ', "").contains(&long.replace(' ', "")), "{joined}");
+        // No choices hint while typing.
+        assert!(!text(&panel.foot).contains("↑↓ choose"));
+    }
+
+    #[test]
+    fn feedback_cursor_sits_on_its_character() {
+        let mut p = prompt("bash", serde_json::json!({ "command": "cargo test" }));
+        p.feedback = Some("añb\u{202e}".to_string());
+        p.feedback_cursor = 1; // before ñ
+        let foot = permission_panel(&p, 80, None).foot;
+        let line = foot.iter().find(|l| l.spans.iter().any(|s| s.content == "ñ")).expect("cursor span");
+        let cursor = line.spans.iter().find(|s| s.style.bg == Some(Color::White)).unwrap();
+        assert_eq!(cursor.content, "ñ");
+        // The bidi override shows as a visible dot, never raw.
+        let all = text(&foot);
+        assert!(all.contains("b·") && !all.contains('\u{202e}'), "{all}");
     }
 
     #[test]
@@ -4148,6 +4281,27 @@ mod conversation_tests {
         assert!(t.starts_with("  ✓ Edit  parse.rs  · +4 -2 lines\n      - a\n      + b\n      + c\n      + d\n"), "{t}");
         assert!(t.ends_with("\n      … 2 more lines · ctrl+e to see all"), "{t}");
         assert!(!t.contains("+ f"), "only the first {EDIT_PREVIEW_LINES} diff lines");
+    }
+
+    #[test]
+    fn a_no_at_the_prompt_reads_as_yours_with_what_you_said() {
+        let out = "Permission denied: the user said no and told you what to do instead: use cargo nextest";
+        let b = block("bash", "Bash(cargo test)", ToolStatus::Error, "Permission denied: the user…", out);
+        let mut lines = Vec::new();
+        render_tool_block(&b, &mut lines, 80);
+        assert_eq!(text(&lines), "  ✗ Bash  cargo test  · you said no\n      instead: use cargo nextest");
+
+        let b = block("file_edit", "Edit(a.rs)", ToolStatus::Error, "x", "Permission denied: User denied");
+        let mut lines = Vec::new();
+        render_tool_block(&b, &mut lines, 80);
+        assert_eq!(text(&lines), "  ✗ Edit  a.rs  · you said no");
+
+        // A rule or plan mode saying no is not the user's no.
+        let out = "Permission denied: Requires user approval";
+        let b = block("bash", "Bash(rm -rf x)", ToolStatus::Error, "Permission denied: Requires user approval", out);
+        let mut lines = Vec::new();
+        render_tool_block(&b, &mut lines, 80);
+        assert!(!text(&lines).contains("you said no"), "{}", text(&lines));
     }
 
     #[test]
