@@ -1314,6 +1314,8 @@ mod tests {
         for cmd in [
             "GIT_CONFIG_COUNT=0 git log",
             "git -c safe.bareRepository=all log",
+            // Naming a bare repository on purpose asks too.
+            "git --git-dir=inner.git log",
         ] {
             assert_ne!(
                 classify_bash_command(cmd),

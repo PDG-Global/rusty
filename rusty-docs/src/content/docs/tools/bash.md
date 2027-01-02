@@ -85,6 +85,10 @@ echo "data" > /tmp/output.txt
 The path check does not catch read paths built from shell variables or subshells, or what scripts run through interpreters (`bash -c`, `python -c`, ...) do. Bypass mode skips the check entirely, so bash commands can touch any file your user can. There is no OS-level sandbox yet.
 :::
 
+## Git
+
+git commands run with `safe.bareRepository=explicit`, so git won't use a bare repository it finds by walking into a folder (one checked into a project, for example). To work inside a bare repository on purpose, name it with `git --git-dir=<path>`; that command asks before running.
+
 ## Examples
 
 ```json
