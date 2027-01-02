@@ -731,21 +731,6 @@ fn check_bash_paths(command: &str, working_dir: &Path) -> Result<(), RustyError>
 static PENDING_SANDBOX_NOTIFIED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// A private temp root for sandboxed commands when the environment has no
-/// TMPDIR. Created once per process (one process serves one session) with
-/// a random name and mode 0700 — predictable names let another local user
-/// pre-create the directory — and removed when the process exits.
-fn session_tmpdir() -> &'static std::path::Path {
-    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        tempfile::Builder::new()
-            .prefix("rusty-sb-")
-            .tempdir()
-            .expect("private temp root")
-    })
-    .path()
-}
-
 pub struct BashTool;
 
 #[async_trait]
@@ -817,6 +802,9 @@ impl Tool for BashTool {
         // Fail-closed: if the sandbox cannot be applied, the command does
         // not run. Network is denied until the opt-in setting is wired.
         let mut sandbox_note: Option<&'static str> = None;
+        // Held until the command has finished: the private temp root must
+        // outlive the child but must not outlive the call.
+        let mut _temp_guard: Option<tempfile::TempDir> = None;
         if ctx.permission_mode != rusty_core::PermissionMode::BypassPermissions {
             let canon = ctx.working_dir.canonicalize().map_err(|e| {
                 rusty_core::RustyError::Tool(format!(
@@ -826,13 +814,23 @@ impl Tool for BashTool {
             })?;
             let mut host_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
                 std::env::vars_os().collect();
-            // A per-process private temp root when none is set: a shared
-            // /tmp is an IPC surface the sandbox should not hand out.
+            // A private temp root per command when none is set: a shared
+            // /tmp is an IPC surface the sandbox should not hand out. A
+            // random 0700 directory, removed when the command finishes.
             if !host_env.iter().any(|(k, _)| k == "TMPDIR") {
+                let tmp = tempfile::Builder::new()
+                    .prefix("rusty-sb-")
+                    .tempdir()
+                    .map_err(|e| {
+                        rusty_core::RustyError::Tool(format!(
+                            "Sandbox: cannot create the private temp root: {e}"
+                        ))
+                    })?;
                 host_env.push((
                     std::ffi::OsString::from("TMPDIR"),
-                    session_tmpdir().to_path_buf().into_os_string(),
+                    tmp.path().to_path_buf().into_os_string(),
                 ));
+                _temp_guard = Some(tmp);
             }
             let plan = rusty_core::sandbox::build_plan(
                 &canon,

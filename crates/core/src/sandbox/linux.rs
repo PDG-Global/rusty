@@ -4,11 +4,12 @@
 //! Linux enforcement: Landlock for file-system containment plus a
 //! seccomp-bpf companion filter for socket and io_uring access.
 //!
-//! All variable-length data (paths, the BPF program) is built in the parent
-//! inside [`attach`]; the `pre_exec` hook only performs syscalls, so nothing
-//! allocates after fork. Restrictions are in place before `execve` and there
-//! is no wrapper process. Any failure returns an error and the spawn fails:
-//! never an unsandboxed fallback.
+//! All variable-length data (paths, the BPF program) and all rule handles
+//! (parent-opened `O_PATH` fds) are built in the parent inside [`attach`];
+//! the `pre_exec` hook only performs syscalls, so nothing allocates after
+//! fork and the child opens nothing by path. Restrictions are in place
+//! before `execve` and there is no wrapper process. Any failure returns an
+//! error and the spawn fails: never an unsandboxed fallback.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -99,14 +100,27 @@ const AUDIT_ARCH_NATIVE: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("sandbox: unsupported architecture for the seccomp filter");
 
-/// One prepared path-beneath rule, built in the parent.
+/// One prepared path-beneath rule, built in the parent. The `O_PATH`
+/// handle is opened in the parent and carried into the child: the child
+/// opens nothing by path, so nothing can swap a path component between
+/// validation and enforcement. The single exception is `/proc/self`, which
+/// names the child's own pid tree and must be resolved there.
 struct PreparedRule {
+    fd: Option<libc::c_int>,
+    /// The path, for error messages (and the child-side open of
+    /// `/proc/self`).
     path: CString,
     allowed_access: u64,
     required: bool,
-    /// `false` opens with `O_NOFOLLOW` (env-derived roots, canonicalised in
-    /// the parent); `true` follows symlinks (`/proc/self`, a magic symlink).
-    follow: bool,
+}
+
+impl Drop for PreparedRule {
+    fn drop(&mut self) {
+        if let Some(fd) = self.fd.take() {
+            // SAFETY: closing our own fd.
+            unsafe { libc::close(fd) };
+        }
+    }
 }
 
 /// Attach enforcement to `cmd` (before spawn). Everything variable-length
@@ -144,26 +158,64 @@ pub fn attach(cmd: &mut std::process::Command, plan: SandboxPlan) -> Result<Sand
     Ok(SandboxStatus::Enforced)
 }
 
-/// Resolve rule paths in the parent: canonicalise what exists so a later
-/// symlink swap cannot redirect a grant, and convert to C strings here so
-/// the child never allocates.
+/// Prepare the rule set in the parent: open every path here (O_PATH,
+/// `O_NOFOLLOW`, with a symlink check) and convert to C strings here, so
+/// the child never allocates and never opens by path. No second
+/// canonicalisation: the parent's open is the resolution.
 fn prepare_rules(plan: &SandboxPlan) -> Result<Vec<PreparedRule>, String> {
     let mut rules = Vec::new();
     let mut add = |path: &Path, allowed_access: u64, required: bool, follow: bool| {
-        let resolved = if follow {
-            path.to_path_buf()
-        } else {
-            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-        };
-        let c = CString::new(resolved.as_os_str().as_bytes())
-            .map_err(|_| format!("sandbox root contains NUL byte: {}", resolved.display()))?;
+        let c = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| format!("sandbox root contains NUL byte: {}", path.display()))?;
+        if follow {
+            // /proc/self names the child's own pid tree; the child opens it.
+            rules.push(PreparedRule {
+                fd: None,
+                path: c,
+                allowed_access,
+                required,
+            });
+            return Ok::<(), String>(());
+        }
+        let flags = libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        // SAFETY: O_PATH open of a prepared C string; the fd is carried
+        // into the child and closed when the rule is dropped.
+        let fd = unsafe { libc::open(c.as_ptr(), flags) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            let code = err.raw_os_error();
+            if !required && matches!(code, Some(libc::ENOENT) | Some(libc::ELOOP)) {
+                // Not there (or is a symlink now): grant nothing, fail nothing.
+                return Ok(());
+            }
+            return Err(format!(
+                "cannot open {} for a sandbox rule: {err}",
+                path.display()
+            ));
+        }
+        // O_PATH | O_NOFOLLOW on a symlink succeeds and refers to the link
+        // itself; a rule on that would grant the wrong object. Treat a
+        // symlink fd like the ELOOP case above.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let st_rc = unsafe { libc::fstat(fd, &mut st) };
+        if st_rc != 0 || st.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            // SAFETY: closing our own fd.
+            unsafe { libc::close(fd) };
+            if !required {
+                return Ok(());
+            }
+            return Err(format!(
+                "sandbox rule path {} resolved to a symlink; refusing the grant",
+                path.display()
+            ));
+        }
         rules.push(PreparedRule {
+            fd: Some(fd),
             path: c,
             allowed_access,
             required,
-            follow,
         });
-        Ok::<(), String>(())
+        Ok(())
     };
 
     // Required rules: the working directory and explicit file grants must
@@ -287,39 +339,25 @@ fn landlock_restrict(ruleset_attr: &RulesetAttr, rules: &[PreparedRule]) -> Resu
 }
 
 fn add_rule(ruleset_fd: libc::c_int, rule: &PreparedRule) -> Result<(), String> {
-    let flags = libc::O_PATH | libc::O_CLOEXEC | if rule.follow { 0 } else { libc::O_NOFOLLOW };
-    // SAFETY: O_PATH open of a prepared C string; the fd is closed after the
-    // rule is added. O_NOFOLLOW keeps a symlink swapped in after the parent's
-    // canonicalisation from redirecting a grant.
-    let parent_fd = unsafe { libc::open(rule.path.as_ptr(), flags) };
-    if parent_fd < 0 {
-        let err = std::io::Error::last_os_error();
-        let code = err.raw_os_error();
-        if !rule.required && matches!(code, Some(libc::ENOENT) | Some(libc::ELOOP)) {
-            // Not there (or is a symlink now): grant nothing, fail nothing.
-            return Ok(());
+    // The parent opened the handle at prepare time; only /proc/self (a
+    // magic symlink naming this very process) is opened here.
+    let parent_fd = match rule.fd {
+        Some(fd) => fd,
+        None => {
+            // SAFETY: O_PATH open of a prepared C string; the fd is closed
+            // after the rule is added. Symlinks are followed on purpose:
+            // /proc/self is one.
+            let fd = unsafe { libc::open(rule.path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+            if fd < 0 {
+                return Err(format!(
+                    "cannot open {} for a sandbox rule: {}",
+                    rule.path.to_string_lossy(),
+                    errno_str()
+                ));
+            }
+            fd
         }
-        return Err(format!(
-            "cannot open {} for a sandbox rule: {err}",
-            rule.path.to_string_lossy()
-        ));
-    }
-    // O_PATH | O_NOFOLLOW on a symlink succeeds and refers to the link
-    // itself; a rule on that would grant the wrong object. Treat a
-    // symlink fd like the ELOOP case above.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let st_rc = unsafe { libc::fstat(parent_fd, &mut st) };
-    if st_rc != 0 || st.st_mode & libc::S_IFMT == libc::S_IFLNK {
-        // SAFETY: closing our own fd.
-        unsafe { libc::close(parent_fd) };
-        if !rule.required {
-            return Ok(());
-        }
-        return Err(format!(
-            "sandbox rule path {} resolved to a symlink; refusing the grant",
-            rule.path.to_string_lossy()
-        ));
-    }
+    };
 
     let attr = PathBeneathAttr {
         allowed_access: rule.allowed_access,
@@ -336,8 +374,10 @@ fn add_rule(ruleset_fd: libc::c_int, rule: &PreparedRule) -> Result<(), String> 
         )
     };
     let saved = errno_str();
-    // SAFETY: closing our own fd.
-    unsafe { libc::close(parent_fd) };
+    if rule.fd.is_none() {
+        // SAFETY: closing the fd this function opened.
+        unsafe { libc::close(parent_fd) };
+    }
     if rc != 0 {
         if rule.required {
             return Err(format!(
@@ -622,7 +662,7 @@ mod tests {
         for (i, ins) in prog.iter().enumerate() {
             let check = |rel: u8| {
                 let target = i + 1 + rel as usize;
-                assert!(target <= prog.len(), "jump out of program at {i}");
+                assert!(target < prog.len(), "jump out of program at {i}");
             };
             check(ins.jt);
             check(ins.jf);

@@ -14,6 +14,7 @@
 #![cfg(target_os = "linux")]
 
 use std::ffi::OsString;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -106,6 +107,16 @@ fn python_probe(code: &str) -> String {
     format!(
         "command -v python3 >/dev/null || {{ echo MISSING_PYTHON3; exit 97; }}\n\
          python3 - <<'PYEOF'\n{code}\nPYEOF"
+    )
+}
+
+/// Like [`python_probe`], but `exec`s python so the sandboxed process *is*
+/// the interpreter: a signal that kills the probe kills the spawn itself
+/// and is observable as the spawn's exit signal.
+fn python_probe_exec(code: &str) -> String {
+    format!(
+        "command -v python3 >/dev/null || {{ echo MISSING_PYTHON3; exit 97; }}\n\
+         exec python3 - <<'PYEOF'\n{code}\nPYEOF"
     )
 }
 
@@ -299,15 +310,25 @@ fn inet_sockets_follow_network_policy() {
 }
 
 #[test]
-fn outbound_fetch_fails_when_network_denied() {
+fn outbound_connections_fail_when_network_denied() {
+    // Asserted at the syscall the policy gates — socket creation — so the
+    // test needs no DNS and no runner networking. A resolver failure is
+    // not the sandbox's error and must not be able to stand in for one.
     let f = fixtures();
     let out = f.run(
         f.plan(NetworkPolicy::Denied),
         python_probe(
-            "import urllib.request\nurllib.request.urlopen('https://example.com', timeout=5)",
+            "import errno, socket\n\
+             try: s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\
+             except OSError as e: print('SOCKET_DENIED', e.errno); assert e.errno == errno.EPERM, e.errno\n\
+             else: print('SOCKET_ALIVE')",
         ),
     );
-    assert_denied_by_sandbox(&out, "outbound fetch");
+    assert_probe_ran(&out, "network probe");
+    assert!(out.status.success(), "{}", out_text(&out));
+    let text = out_text(&out);
+    assert!(text.contains("SOCKET_DENIED 1"), "{}", text);
+    assert!(!text.contains("SOCKET_ALIVE"), "{}", text);
 }
 
 // ── seccomp: arch, x32 and io_uring ───────────────────────────────────
@@ -315,29 +336,55 @@ fn outbound_fetch_fails_when_network_denied() {
 #[test]
 fn io_uring_socket_creation_denied() {
     let f = fixtures();
-    // seccomp intercepts before the syscall dispatch, so the probe sees
-    // EPERM regardless of kernel support for io_uring.
-    let out = f.run(
-        f.plan(NetworkPolicy::Denied),
-        python_probe(
-            "import ctypes\n\
-             l = ctypes.CDLL(None, use_errno=True)\n\
-             r = l.syscall(425, ctypes.create_string_buffer(256), 0)\n\
-             e = ctypes.get_errno()\n\
-             print('rc', r, 'errno', e)\n\
-             assert r == -1 and e == 1, (r, e)",
-        ),
+    let probe = python_probe(
+        "import ctypes\n\
+         l = ctypes.CDLL(None, use_errno=True)\n\
+         r = l.syscall(425, ctypes.create_string_buffer(256), 0)\n\
+         e = ctypes.get_errno()\n\
+         print('IO_URING', r, e)",
     );
+    // seccomp intercepts before the syscall dispatch, so the probe sees
+    // EPERM regardless of kernel support for io_uring. When the host
+    // itself already returns EPERM (`kernel.io_uring_disabled`), inside and
+    // outside are indistinguishable, so the test skips instead of passing
+    // vacuously.
+    let outside = Command::new("bash")
+        .arg("-c")
+        .arg(&probe)
+        .output()
+        .expect("probe outside");
+    let outside_text = out_text(&outside);
+    assert_probe_ran(&outside, "io_uring probe (outside)");
+    let parse = |text: &str| -> (i64, i64) {
+        text.lines()
+            .find_map(|l| l.strip_prefix("IO_URING "))
+            .and_then(|l| {
+                let mut it = l.split_whitespace();
+                Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+            })
+            .expect("probe prints 'IO_URING <rc> <errno>'")
+    };
+    let (rc_out, errno_out) = parse(&outside_text);
+    if rc_out == -1 && errno_out == 1 {
+        eprintln!("skipping: this host denies io_uring itself (EPERM outside the sandbox)");
+        return;
+    }
+
+    let out = f.run(f.plan(NetworkPolicy::Denied), probe);
     assert_probe_ran(&out, "io_uring probe");
     assert!(out.status.success(), "{}", out_text(&out));
+    assert_eq!(parse(&out_text(&out)), (-1, 1), "{}", out_text(&out));
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn foreign_abi_syscalls_kill_the_process() {
     let f = fixtures();
     // i386 `int 0x80` numbering in a 64-bit process must hit the foreign-arch
-    // kill (nr 359 = i386 socket). The sandboxed process dies by SIGSYS;
-    // without the arch check it would print a return code.
+    // kill (nr 359 = i386 socket). The probe is exec'd, so the sandboxed
+    // process is the interpreter itself and must die by SIGSYS — surviving,
+    // or dying by anything else, is not the property under test. (x86_64
+    // only: `int 0x80` does not exist on other architectures.)
     let shellcode: Vec<u8> = vec![
         0xb8, 0x67, 0x01, 0x00, 0x00, // mov eax, 359 (i386 socket)
         0xbb, 0x01, 0x00, 0x00, 0x00, // mov ebx, 1
@@ -347,7 +394,7 @@ fn foreign_abi_syscalls_kill_the_process() {
     let hex: String = shellcode.iter().map(|b| format!("\\x{b:02x}")).collect();
     let out = f.run(
         f.plan(NetworkPolicy::Denied),
-        python_probe(&format!(
+        python_probe_exec(&format!(
             "import mmap, ctypes\n\
              m = mmap.mmap(-1, 4096, prot=7)\n\
              m.write(b\"{hex}\")\n\
@@ -362,16 +409,19 @@ fn foreign_abi_syscalls_kill_the_process() {
         !text.contains("SURVIVED"),
         "foreign-arch call survived: {text}"
     );
-    assert!(
-        !out.status.success(),
-        "expected the process to be killed: {text}"
+    assert_eq!(
+        out.status.signal(),
+        Some(libc::SIGSYS as i32),
+        "expected death by SIGSYS: {text}"
     );
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn x32_numbering_denied() {
     let f = fixtures();
-    // x32 encodes nr | 0x40000000; that must hit the deny path.
+    // x32 encodes nr | 0x40000000; that must hit the deny path. (x86_64
+    // only: x32 numbering does not exist on other architectures.)
     let shellcode: Vec<u8> = vec![
         0xb8, 0x29, 0x00, 0x00, 0x40, // mov eax, 0x40000029 (x32 socket)
         0x48, 0x31, 0xff, // xor rdi, rdi (AF_UNSPEC)
@@ -499,6 +549,36 @@ fn swapped_root_to_sensitive_dir_rejected() {
     std::os::unix::fs::symlink(&ssh, &link).unwrap();
     let mut plan = f.plan(NetworkPolicy::Denied);
     plan.write_roots[1] = link;
+    let mut cmd = Command::new("bash");
+    assert!(prepare_spawn(&mut cmd, plan).is_err());
+}
+
+#[test]
+fn swapped_root_to_plain_dir_rejected() {
+    // A swap aimed at a plain, non-sensitive directory must be refused
+    // just the same: the grant has to land exactly where its name points,
+    // wherever that is.
+    let f = fixtures();
+    let other = f.parent.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let link = f.parent.path().join("swapped3");
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    let mut plan = f.plan(NetworkPolicy::Denied);
+    plan.write_roots[1] = link;
+    let mut cmd = Command::new("bash");
+    assert!(prepare_spawn(&mut cmd, plan).is_err());
+}
+
+#[test]
+fn env_root_under_home_outside_toolchain_rejected() {
+    // Nothing under $HOME is granted except the named toolchain paths: an
+    // environment value must not be able to point a root at ~/Documents,
+    // ~/.aws or anywhere else in home.
+    let f = fixtures();
+    let docs = f.outside.join("documents");
+    std::fs::create_dir(&docs).unwrap();
+    let mut plan = f.plan(NetworkPolicy::Denied);
+    plan.write_roots.push(docs);
     let mut cmd = Command::new("bash");
     assert!(prepare_spawn(&mut cmd, plan).is_err());
 }
