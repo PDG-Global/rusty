@@ -1155,3 +1155,72 @@ async fn output_tokens_add_up_across_calls_when_the_provider_reports_none() {
     // thinking and tool-call text, not just the last call's reply.
     assert_eq!(agent.total_usage().output_tokens, 130);
 }
+
+// ---------------------------------------------------------------------------
+// Approval mode: yolo replaces the prompt tier only
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn yolo_allows_an_ordinary_write_without_a_callback() {
+    // Without a permission callback a write is denied ("no one to ask");
+    // yolo answers the prompt tier with allow-once instead.
+    let (p, _) = FakeProvider::new(vec![
+        call("fake_write", "{\"path\":\"a\"}"),
+        end("Done."),
+        end("Confirmed complete."),
+    ]);
+    let (w, inputs) = FakeTool::new("fake_write", PermissionLevel::Write);
+    let mut agent = Agent::new(
+        p,
+        vec![w],
+        Config::default(),
+        std::env::temp_dir(),
+        "test system prompt".to_string(),
+    );
+    agent.set_permission_mode(PermissionMode::Default);
+    agent.set_approval_mode(rusty_core::permissions::ApprovalMode::Yolo);
+    assert_eq!(run(&mut agent).await.unwrap(), "Confirmed complete.");
+    assert_eq!(inputs.lock().unwrap().as_slice(), &[json!({"path": "a"})]);
+}
+
+#[tokio::test]
+async fn yolo_still_refuses_a_protected_write() {
+    // A protected path is resolved by the prompt in every mode; yolo
+    // replaces the prompt, not the protection.
+    let (p, _) = FakeProvider::new(vec![
+        call("file_write", "{\"path\":\".ssh/authorized_keys\"}"),
+        end("Done."),
+    ]);
+    let (w, inputs) = FakeTool::new("file_write", PermissionLevel::Write);
+    let mut agent = Agent::new(
+        p,
+        vec![w],
+        Config::default(),
+        std::env::temp_dir(),
+        "test system prompt".to_string(),
+    );
+    agent.set_permission_mode(PermissionMode::Default);
+    agent.set_approval_mode(rusty_core::permissions::ApprovalMode::Yolo);
+    assert_eq!(run(&mut agent).await.unwrap(), "Done.");
+    assert!(
+        inputs.lock().unwrap().is_empty(),
+        "the protected write must not run"
+    );
+}
+
+#[tokio::test]
+async fn yolo_does_not_defeat_plan_mode() {
+    let (p, _) = FakeProvider::new(vec![call("fake_write", "{\"path\":\"a\"}"), end("Done.")]);
+    let (w, inputs) = FakeTool::new("fake_write", PermissionLevel::Write);
+    let mut agent = Agent::new(
+        p,
+        vec![w],
+        Config::default(),
+        std::env::temp_dir(),
+        "test system prompt".to_string(),
+    );
+    agent.set_permission_mode(PermissionMode::Plan);
+    agent.set_approval_mode(rusty_core::permissions::ApprovalMode::Yolo);
+    assert_eq!(run(&mut agent).await.unwrap(), "Done.");
+    assert!(inputs.lock().unwrap().is_empty(), "plan mode is read-only");
+}

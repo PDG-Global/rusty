@@ -4,7 +4,7 @@
 use futures::future::join_all;
 use futures::StreamExt;
 use rusty_core::permissions::{
-    classify_bash_command, make_allow_key, BashClassification, PermissionDecision,
+    classify_bash_command, make_allow_key, ApprovalMode, BashClassification, PermissionDecision,
     PermissionLevel, PermissionRequest,
 };
 use rusty_core::{
@@ -96,6 +96,7 @@ pub struct Agent {
     /// Unlike `total_usage.input_tokens`, this is NOT accumulated across turns.
     current_context_tokens: u32,
     permission_mode: PermissionMode,
+    approval_mode: ApprovalMode,
     max_turns: u32,
     permission_callback: Option<PermissionCallback>,
     question_callback: Option<QuestionCallback>,
@@ -203,6 +204,7 @@ impl Agent {
             total_usage: UsageInfo::default(),
             current_context_tokens: 0,
             permission_mode: PermissionMode::Default,
+            approval_mode: ApprovalMode::Default,
             max_turns,
             permission_callback: None,
             question_callback: None,
@@ -238,6 +240,13 @@ impl Agent {
 
     pub fn permission_mode(&self) -> PermissionMode {
         self.permission_mode
+    }
+
+    /// Set how the interactive approval tier answers. `Yolo` skips the
+    /// prompt tier only — plan mode, protected-path refusals, rule denies
+    /// and the OS sandbox run before it and are untouched.
+    pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
+        self.approval_mode = mode;
     }
 
     /// The mode that planning will return to.
@@ -1928,6 +1937,19 @@ impl Agent {
         level: PermissionLevel,
         protected: Option<&str>,
     ) -> PermissionDecision {
+        // Yolo answers the prompt tier here, before the callback: it is
+        // "no prompting", not "no rules". A protected-file write is still
+        // refused — its only resolution path is the prompt, and yolo does
+        // not grant what a prompt exists to guard.
+        if self.approval_mode == ApprovalMode::Yolo {
+            return match protected {
+                Some(path) => PermissionDecision::Deny(format!(
+                    "{tool_name} targets a protected file ({path}). \
+                     Writes to it need approval and yolo mode does not grant it."
+                )),
+                None => PermissionDecision::AllowOnce,
+            };
+        }
         let Some(ref cb) = self.permission_callback else {
             return PermissionDecision::Deny(match protected {
                 Some(path) => format!(

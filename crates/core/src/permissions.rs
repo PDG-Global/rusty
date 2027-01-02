@@ -158,6 +158,22 @@ fn path_components(path: &str) -> Vec<String> {
     out
 }
 
+/// How the interactive approval tier answers, independent of
+/// [`PermissionMode`] (which decides *what* needs approval):
+///
+/// - `Default`: the prompt tier runs as designed — a terminal prompt, or
+///   a request to the host in stream-json mode.
+/// - `Yolo`: the prompt tier is skipped — ordinary requests are allowed
+///   as if answered "once". Everything above the prompt tier is
+///   unchanged: plan mode, protected-path refusals, rule denies and the
+///   OS sandbox all still apply. Yolo is not [`PermissionMode::BypassPermissions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalMode {
+    #[default]
+    Default,
+    Yolo,
+}
+
 /// Whether a write to `path` touches a protected file or directory.
 pub fn is_protected_path(path: &str) -> bool {
     let components = path_components(path);
