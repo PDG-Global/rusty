@@ -158,7 +158,6 @@ fn path_components(path: &str) -> Vec<String> {
     out
 }
 
-/// Whether a write to `path` touches a protected file or directory.
 /// How the interactive approval tier answers, independent of
 /// [`PermissionMode`] (which decides *what* needs approval):
 ///
@@ -175,6 +174,7 @@ pub enum ApprovalMode {
     Yolo,
 }
 
+/// Whether a write to `path` touches a protected file or directory.
 pub fn is_protected_path(path: &str) -> bool {
     let components = path_components(path);
     PROTECTED_PATH_PATTERNS.iter().any(|pat| {
