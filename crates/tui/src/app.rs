@@ -1106,9 +1106,12 @@ impl AppState {
     /// If the slash-command menu is open, replace the input with the highlighted
     /// command and close the menu. Called before submitting on Enter, so Enter
     /// runs what is highlighted rather than the partial text typed so far.
+    /// Input that already names a command exactly is kept as typed.
     pub fn accept_autocomplete(&mut self) {
         if let Some(ac) = self.autocomplete.take() {
-            if !ac.matches.is_empty() {
+            let typed = self.input.trim().to_lowercase();
+            let exact = ac.matches.iter().any(|(cmd, _)| *cmd == typed);
+            if !ac.matches.is_empty() && !exact {
                 self.input = ac.selected_command().to_string();
                 self.cursor_pos = self.input.len();
             }
@@ -3021,6 +3024,18 @@ mod tests {
             s.autocomplete = Some(ac);
             s.accept_autocomplete();
             assert_eq!(s.input, expected);
+        }
+
+        #[test]
+        fn exact_command_is_kept_even_if_another_is_highlighted() {
+            let mut s = AppState::default();
+            s.input = "/model".to_string();
+            let mut ac = AutocompleteState::compute("/").unwrap();
+            ac.selected = ac.matches.iter().position(|(c, _)| c != "/model").unwrap();
+            s.autocomplete = Some(ac);
+            s.accept_autocomplete();
+            assert_eq!(s.input, "/model");
+            assert!(s.autocomplete.is_none());
         }
 
         #[test]
