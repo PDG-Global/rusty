@@ -17,13 +17,15 @@ description: 会话期间控制 Rusty 的内置命令
 | `/resume` | `/r` | 恢复已保存的会话（TUI 模式下为交互式选择器） |
 | `/sessions` | `/s` | 列出所有已保存的会话 |
 | `/compact` | | 强制进行对话压缩 |
-| `/clear` | | 清屏 |
+| `/clear` | | 清除当前对话 |
 | `/copy` | `/c` | 将最后一条助手响应复制到剪贴板 |
 | `/model` | `/m` | 显示当前模型 |
 | `/rename` | | 重命名当前会话 |
-| `/permissions` | `/perms` | 查看或撤销「始终允许」的工具权限 |
-| `/settings` | | 打开模型注册表与通用设置浮层（仅 TUI） |
-| `/cost` | | 显示 token 用量与预估费用 |
+| `/permissions` | `/perms` | 列出或撤销「始终允许」的工具权限 |
+| `/settings` | | 打开设置：模型、密钥和激活模型（仅 TUI） |
+| `/plan` | | 切换到 plan 模式，可附带任务 |
+| `/test` | | 测试与当前模型的连接 |
+| `/version` | `/v` | 显示版本并检查更新 |
 | `/quit` | `/exit`、`/q` | 退出（会保存会话） |
 
 ## 命令详解
@@ -38,44 +40,44 @@ description: 会话期间控制 Rusty 的内置命令
 
 ### /model
 
-显示当前活动的模型名称、提供方与 API base URL。
+显示当前模型的名称。
 
 ### /permissions
 
-显示当前权限状态：
+列出保存在 `~/.rusty/settings.json` 的 `allowed_tools` 中的「始终允许」条目。用 `/permissions remove <条目>` 撤销某一条。
 
-- **会话允许列表**：仅本次会话内被批准的工具
-- **永久允许列表**：被永久批准的工具（持久化在 `~/.rusty/settings.json`）
-
-你也可以在此视图中撤销特定的「始终允许」权限。
-
-永久允许列表条目使用 `tool_name:exact_input` 格式。例如：
+bash 条目的格式是 `bash:cmd:` 加上完整命令，其他工具的条目就是工具名本身。例如：
 
 ```
-bash:git status
-bash:cargo check
-file_read:src/main.rs
+bash:cmd:git status
+bash:cmd:cargo check
+file_write
 ```
+
+哪些命令可以被保存，见[权限](/zh-cn/configuration/permissions/)。
 
 ### /settings
 
 打开设置浮层（仅 TUI 模式）。这提供了一个可视化编辑器，用于：
 
-- **模型注册表**：浏览并切换已配置的模型、编辑模型条目
-- **通用设置**：权限模式、思考等级及其他偏好
+- **模型注册表**：浏览并切换已配置的模型，添加和编辑模型条目及其密钥
+- **通用设置**：默认权限模式与思考等级
 
-### /cost
+### /plan
 
-显示当前会话的 token 用量统计：
+切换到 plan 模式。Rusty 用只读工具进行调查，通过 `exit_plan_mode` 提出带编号的计划，并在更改任何内容之前等待你批准。在命令后附上任务（`/plan 添加 --json 参数`）可立即开始规划。见 [Plan 模式](/zh-cn/configuration/permissions/#plan-模式)。
 
-- 消耗的输入 token
-- 生成的输出 token
-- 思考 token 总数
-- 预估费用（基于设置中配置的每模型定价）
+### /test
+
+向当前模型发送一个简短请求，报告连接是否正常。
+
+### /version
+
+显示已安装的版本，并检查是否有更新的版本可用。
 
 ### /resume
 
-在 TUI 模式下，显示交互式选择器以浏览并选择已保存的会话。在标准输入 REPL 模式下，接受会话 ID 作为参数。
+在 TUI 模式下，显示交互式选择器以浏览并选择已保存的会话。在标准输入 REPL 模式下，列出已保存的会话并让你输入编号。
 
 ### /init
 

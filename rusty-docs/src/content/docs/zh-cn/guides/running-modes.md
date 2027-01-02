@@ -19,12 +19,12 @@ Rusty 支持三种运行模式，以适应不同的工作流与环境。
 - 显示模型、权限模式与 token 用量的状态栏
 - 可滚动的消息历史
 - 退出时保存会话
-- 通过侧边栏（`/settings`）选择模型注册表
+- 用于管理模型、密钥和激活模型的设置界面（`/settings`）
 - Plan 模式：Shift+Tab 或 `/plan`，只读调查后批准计划
 
 ```bash
 rusty
-rusty --preset openai --api-key sk-...
+RUSTY_API_KEY=YOUR_KEY rusty --preset kimi
 rusty --permissions plan
 ```
 
@@ -33,14 +33,19 @@ rusty --permissions plan
 | 按键 | 动作 |
 |-----|--------|
 | `Enter` | 发送消息 |
-| `Up/Down` | 滚动历史 |
+| `Up/Down` | 调出之前的输入 |
+| `PageUp/PageDown` | 滚动对话记录 |
 | `Tab` | 自动补全斜杠命令 |
-| `Ctrl+C` | 取消当前操作 |
-| `Ctrl+D` | 退出 |
+| `Shift+Tab` | 循环切换模式：default、accept-edits、plan |
+| `Esc` | 取消当前响应 |
+| `Ctrl+C` | 退出（按两次） |
+| `Ctrl+D` | 退出（输入框为空时） |
+
+使用 `--keymap <FILE>` 可从 JSON 文件加载自定义按键绑定。
 
 ## 无头模式
 
-无头模式运行单个提示并打印响应，不显示交互式界面。适合脚本、CI 流水线与非交互式工作流。
+无头模式（`--prompt`）运行单个提示并打印响应，不显示交互式界面。适合脚本、CI 流水线与非交互式工作流。
 
 ```bash
 rusty --prompt "解释这个代码库中的错误处理"
@@ -54,7 +59,9 @@ rusty --preset xiaomi --prompt "列出所有公开的 API 函数"
 | `--prompt` | 要发送的提示（必填，触发无头模式） |
 | `--max-turns` | 代理循环最大迭代次数 |
 | `--max-tokens` | 响应的最大 token 数 |
-| `--permissions` | 权限模式（非交互场景使用 `bypass`） |
+| `--permissions` | 权限模式 |
+
+此模式下无人回答提示，因此任何需要询问的工具调用都会被拒绝，写入受保护文件的操作也总是被拒绝。使用 `--permissions accept-edits` 可放行文件编辑。`bypass` 还会让 bash 命令无需询问直接运行，包括访问工作目录外路径的命令，因此只应在容器或虚拟机等可随时丢弃的环境中使用。
 
 响应完成后会自动保存会话。
 
@@ -80,7 +87,7 @@ rusty --headless
 | 交互式编码会话 | TUI |
 | 脚本与自动化 | 无头 |
 | 简单终端或 SSH 会话 | 标准输入 REPL |
-| CI/CD 流水线 | 无头 + `--permissions bypass` |
+| CI/CD 流水线 | 无头；仅在可丢弃的容器或虚拟机中使用 `--permissions bypass` |
 | 快速一次性提问 | 无头 |
 | 长时间的开发工作 | TUI + 会话恢复 |
 | 规划与任务跟踪 | TUI plan 模式（Shift+Tab 或 `/plan`） |

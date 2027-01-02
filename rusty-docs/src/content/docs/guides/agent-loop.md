@@ -18,7 +18,7 @@ The agent loop is the core orchestrator in Rusty. It manages the conversation be
 
 4.  **Stream response** -- The response is streamed back event by event: text deltas, thinking deltas, and tool call deltas are accumulated as they arrive.
 
-5.  **Process tool calls** -- If the response contains tool calls, all calls are executed concurrently via a `JoinSet`. Each tool call runs as an independent spawned task, with results collected and returned in call-order once all complete.
+5.  **Process tool calls** -- If the response contains tool calls, Rusty first checks permissions for each call in order (see [Permissions](/configuration/permissions/)). The approved calls then run concurrently, each as its own spawned task, and the results are returned in call order once all complete.
 
 6.  **Loop or complete** -- If tool calls were present, the loop returns to step 2 with the new messages. If no tool calls were present, the response text is returned as the final answer.
 
@@ -38,7 +38,7 @@ Use `/compact` to trigger compaction manually.
 
 ## Concurrent Tool Execution
 
-When the LLM issues multiple tool calls in a single response, they are executed concurrently using `tokio::JoinSet`. This means:
+When the LLM issues multiple tool calls in a single response, the approved calls run concurrently as separate Tokio tasks. This means:
 
 - Independent tools (e.g. two `file_read` calls) run in parallel.
 - Results are collected once all tools complete.
@@ -46,7 +46,7 @@ When the LLM issues multiple tool calls in a single response, they are executed 
 
 ## Cancellation
 
-The agent loop can be cancelled at any time via `Ctrl+C` in TUI mode. Cancellation sets an atomic flag that the loop checks between steps. When cancelled:
+The agent loop can be cancelled at any time by pressing `Esc` while a response is streaming in TUI mode. Cancellation sets a flag that the loop checks between steps. When cancelled:
 
 - The current LLM stream is terminated
 - Partial text is discarded
@@ -64,14 +64,17 @@ rusty --max-turns 10 --prompt "Analyse this codebase"
 
 The system prompt is assembled from several sources:
 
-- **Tool descriptions**: Names, descriptions, and input schemas for all available tools
-- **Permission mode**: Current permission mode and allowed tools
+- **Base instructions**: How to work, track tasks, ask questions and write
+- **Permission mode**: Guidance for the current permission mode
 - **Platform info**: Operating system, architecture, working directory
-- **Git status**: Current branch, recent commits, working tree status
-- **Sandbox notice**: Reminder that file operations are restricted to the working directory
-- **Context files**: Contents of AGENTS.md, CLAUDE.md, or RUSTY.md files found in the project
+- **Git status**: Working tree status and recent commits
+- **Working-directory notice**: A reminder that file operations are restricted to the working directory
+- **Context files**: Contents of AGENTS.md, CLAUDE.md, RUSTY.md or MEMORY.md files found in the project
+- **Project memory**: Memories saved with the `memory` tool
 - **Current date**: For time-sensitive operations
 - **Plan mode section**: Added while planning, telling the model to investigate read-only and submit a plan with `exit_plan_mode`
+
+Tool names, descriptions and input schemas are sent alongside the system prompt as tool definitions.
 
 ## Streaming
 
@@ -103,4 +106,4 @@ These callbacks are what drive the TUI streaming display and the permission prom
 
 ## Sub-Agents
 
-Sub-agents are spawned as independent Tokio tasks with their own agent loop instance. They run with `BypassPermissions` and have access to all tools except the `agent` tool (to prevent recursive spawning). The parent agent receives the sub-agent's final response as a single text block.
+Sub-agents are spawned as independent Tokio tasks with their own agent loop instance. An explore sub-agent (the default) only gets read-only tools and runs on the fast model when one is configured. A coder sub-agent gets the file, bash, search and web tools, but never the `agent` tool (to prevent recursive spawning). Sub-agents use the parent's permission mode, with `default` raised to `accept-edits`, and have no one to ask: anything that would need a prompt is denied. The parent agent receives the sub-agent's final response as a single text block. See [Sub-Agents](/tools/sub-agents/).

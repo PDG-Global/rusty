@@ -17,13 +17,15 @@ Slash commands are special commands you can type in the input box (both TUI and 
 | `/resume` | `/r` | Resume a saved session (interactive picker in TUI mode) |
 | `/sessions` | `/s` | List all saved sessions |
 | `/compact` | | Force conversation compaction |
-| `/clear` | | Clear the screen |
+| `/clear` | | Clear the current conversation |
 | `/copy` | `/c` | Copy the last assistant response to the clipboard |
 | `/model` | `/m` | Show the current model |
 | `/rename` | | Rename the current session |
-| `/permissions` | `/perms` | View or revoke always-approved tool permissions |
-| `/settings` | | Open the model registry and general settings overlay (TUI only) |
-| `/cost` | | Show token usage and estimated cost |
+| `/permissions` | `/perms` | List or revoke always-approved tool permissions |
+| `/settings` | | Open settings: models, keys and the active model (TUI only) |
+| `/plan` | | Switch to plan mode, optionally with a task |
+| `/test` | | Test the connection to the current model |
+| `/version` | `/v` | Show the version and check for updates |
 | `/quit` | `/exit`, `/q` | Exit (saves session) |
 
 ## Command Details
@@ -38,44 +40,44 @@ Copies the last assistant response to the system clipboard. Useful for pasting c
 
 ### /model
 
-Displays the currently active model name, provider, and API base URL.
+Displays the current model name.
 
 ### /permissions
 
-Displays the current permission state:
+Lists the always-approved entries saved in `allowed_tools` in `~/.rusty/settings.json`. Revoke one with `/permissions remove <entry>`.
 
-- **Session allowlist**: Tools approved for this session only
-- **Permanent allowlist**: Tools approved permanently (persisted in `~/.rusty/settings.json`)
-
-You can also revoke specific always-approved permissions from this view.
-
-Permanent allowlist entries use the format `tool_name:exact_input`. For example:
+Bash entries are `bash:cmd:` followed by the exact command. Entries for other tools are the bare tool name. For example:
 
 ```
-bash:git status
-bash:cargo check
-file_read:src/main.rs
+bash:cmd:git status
+bash:cmd:cargo check
+file_write
 ```
+
+See [Permissions](/configuration/permissions/) for which commands can be saved.
 
 ### /settings
 
 Opens the settings overlay (TUI mode only). This provides a visual editor for:
 
-- **Model registry**: Browse and switch between configured models, edit model entries
-- **General settings**: Permission mode, thinking level, and other preferences
+- **Model registry**: Browse and switch between configured models, add and edit model entries and their keys
+- **General settings**: Default permission mode and thinking level
 
-### /cost
+### /plan
 
-Displays token usage statistics for the current session:
+Switches to plan mode. Rusty investigates with read-only tools, proposes a numbered plan with `exit_plan_mode`, and waits for your approval before changing anything. Follow the command with a task (`/plan add a --json flag`) to start planning right away. See [Plan Mode](/configuration/permissions/#plan-mode).
 
-- Input tokens consumed
-- Output tokens generated
-- Total thinking tokens
-- Estimated cost (based on per-model pricing configured in settings)
+### /test
+
+Sends a short request to the current model and reports whether the connection works.
+
+### /version
+
+Shows the installed version and checks whether a newer release is available.
 
 ### /resume
 
-In TUI mode, displays an interactive picker to browse and select from saved sessions. In stdin REPL mode, accepts a session ID as an argument.
+In TUI mode, displays an interactive picker to browse and select from saved sessions. In stdin REPL mode, lists the saved sessions and asks for a number.
 
 ### /init
 

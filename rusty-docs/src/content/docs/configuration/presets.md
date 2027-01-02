@@ -6,70 +6,87 @@ description: Pre-configured provider presets for quick setup
 
 ## Available Presets
 
-Rusty ships with presets for popular LLM providers. Use `--preset` to select one:
+Rusty ships with presets for popular LLM providers. The setup wizard and `/settings` offer the same presets, including both the Global and China endpoints. On the command line, `--preset` takes a short name or an entry name:
 
-| Preset | API Base | Default Model |
-|--------|----------|---------------|
-| `xiaomi` | `https://token-plan-cn.xiaomimimo.com/v1` | `mimo-v2.5-pro` |
-| `kimi` | `https://api.kimi.com/coding/v1` | `kimi-for-coding` |
-| `openai` | `https://api.openai.com/v1` | `gpt-6.1-sol` |
-| `deepseek` | `https://api.deepseek.com` | `deepseek-v4-pro` |
-| `zhipu` / `glm` | `https://api.z.ai/api/coding/paas/v4` | `glm-5.3` |
-| `minimax` | `https://api.minimax.io/v1` | `MiniMax-M3` |
-| `anthropic` / `claude` | `https://api.anthropic.com/v1` | `claude-sonnet-5-5` |
-| `ollama` | `http://localhost:11434/v1` | `qwen3-coder:30b` |
+| `--preset` | Entry | API Base | Model | Fast model |
+|------------|-------|----------|-------|------------|
+| `xiaomi`, `mimo` | `xiaomi-cn` | `https://token-plan-cn.xiaomimimo.com/v1` | `mimo-v2.6-pro` | `mimo-v2.6-flash` |
+| | `xiaomi-global` | `https://token-plan-sgp.xiaomimimo.com/v1` | `mimo-v2.6-pro` | `mimo-v2.6-flash` |
+| `kimi`, `moonshot` | `kimi-cn` | `https://api.kimi.com/coding/v1` | `k3.1-pro` | `k3.2-flash` |
+| | `kimi-global` | `https://api.kimi.ai/coding/v1` | `k3.1-pro` | `k3.2-flash` |
+| `deepseek` | `deepseek-global` | `https://api.deepseek.com` | `deepseek-v4-pro` | `deepseek-flash` |
+| | `deepseek-cn` | `https://api.deepseek.com` | `deepseek-v4-pro` | `deepseek-flash` |
+| `zhipu`, `glm` | `zhipu-global` | `https://api.z.ai/api/coding/paas/v4` | `glm-5.4` | `glm-5.3-flash` |
+| | `zhipu-cn` | `https://open.bigmodel.cn/api/coding/paas/v4` | `glm-5.4` | `glm-5.3-flash` |
+| `minimax` | `minimax-global` | `https://api.minimax.io/v1` | `MiniMax-M4` | `MiniMax-M3.1-Flash` |
+| | `minimax-cn` | `https://api.minimax.cn/v1` | `MiniMax-M4` | `MiniMax-M3.1-Flash` |
+| | `openai` | `https://api.openai.com/v1` | `gpt-6.2-sol` | `gpt-6-luna` |
+| `claude` | `anthropic` | `https://api.anthropic.com/v1` | `claude-sonnet-5-6` | `claude-haiku-5-5` |
+| | `ollama` | `http://localhost:11434/v1` | `qwen3-coder:30b` | none |
 
-:::note
-The setup wizard may use slightly different default models for some providers (e.g. `kimi-for-coding`, `gpt-6.1-sol`, `qwen3-coder:30b` for Ollama). CLI presets take precedence when `--preset` is used.
-:::
+An empty first column means the entry name is the only name `--preset` accepts for it (for example `--preset openai` or `--preset xiaomi-global`).
+
+The fast model is a cheaper model of the same provider, used for background work: compaction, suggestions and explore sub-agents. Main turns always use the main model.
 
 ## Usage
 
 ```bash
-# Use OpenAI with an API key
-rusty --preset openai --api-key sk-...
+# Kimi, with the key from the environment
+RUSTY_API_KEY=YOUR_KEY rusty --preset kimi
 
-# Use local Ollama
+# The Global Kimi endpoint
+RUSTY_API_KEY=YOUR_KEY rusty --preset kimi-global
+
+# Local Ollama
 rusty --preset ollama
-
-# Use DeepSeek
-rusty --preset deepseek --api-key sk-...
 ```
+
+If a preset points at a server you have no saved key for, Rusty stops before sending anything and asks for `--api-key` or `RUSTY_API_KEY`. Prefer `RUSTY_API_KEY` or the setup wizard over `--api-key`: a key on the command line ends up in your shell history and the process list.
 
 ## Custom Endpoints
 
 For providers not listed as presets, set `--api-base` and `--model` directly:
 
 ```bash
-rusty --api-base https://your-provider.com/v1 --api-key YOUR_KEY --model your-model
+RUSTY_API_KEY=YOUR_KEY rusty --api-base https://llm.example.com/v1 --model your-model
 ```
 
-Any OpenAI-compatible API endpoint works, including:
+Any OpenAI-compatible API endpoint works, including local servers such as Ollama, vLLM and llama.cpp:
 
-- Azure OpenAI
-- Together AI
-- Groq
-- Fireworks AI
-- Self-hosted vLLM or text-generation-inference
+```bash
+rusty --api-base http://local-llm:8000/v1 --model qwen3-coder
+```
+
+To keep a custom endpoint, add it as a model entry in the setup wizard (choose "Custom (OpenAI-compatible)") or in `/settings`.
 
 ## Presets vs Settings
 
-When using `--preset`, the preset's `api_base` and `default_model` override what is in `~/.rusty/settings.json`. You can still override individual fields with CLI flags:
+`--preset` selects the provider for that run: its API base, model and fast model are used instead of your active model entry. You can still override individual fields with CLI flags:
 
 ```bash
-# Use Xiaomi preset but with a different model
-rusty --preset xiaomi --model mimo-v2-lite --api-key YOUR_KEY
+# Xiaomi preset with a different model
+rusty --preset xiaomi --model mimo-v2.6-flash
+
+# Turn fast-model routing off
+rusty --preset kimi --no-fast-model
 ```
 
 ## Configuring a Default Provider
 
-To set a default provider without using flags every time, edit `~/.rusty/settings.json`:
+To use a provider without flags every time, run `rusty --setup` (or open `/settings`) and pick it. This saves a model entry in `~/.rusty/settings.json` and makes it active:
 
 ```json
 {
-  "api_base": "https://api.openai.com/v1",
-  "default_model": "gpt-6.1-sol",
-  "credential_store": "keyring"
+  "models": [
+    {
+      "group": "Kimi",
+      "name": "kimi-global",
+      "api_base": "https://api.kimi.ai/coding/v1",
+      "model": "k3.1-pro",
+      "fast_model": "k3.2-flash"
+    }
+  ],
+  "active_model": "kimi-global"
 }
 ```
 

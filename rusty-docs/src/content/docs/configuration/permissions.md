@@ -6,108 +6,138 @@ description: Understanding Rusty's tiered permission system
 
 ## Permission Modes
 
-Rusty enforces a tiered permission system to control what tools can do. There are four modes:
+Rusty uses a tiered permission system to decide which tool calls run on their own and which ask you first. There are four modes:
 
 | Mode | Description |
 |------|-------------|
-| `default` | Interactive prompts for write/execute operations |
-| `accept-edits` | Auto-allow file writes, prompt for bash execution |
-| `bypass` | Allow all operations without prompting |
-| `plan` | Read-only mode, no write or execute operations |
+| `default` | Read-only tools run freely. File writes and bash commands that change things ask first. |
+| `accept-edits` | File writes inside the working directory run without asking. Bash commands that change things still ask. |
+| `plan` | Read-only. Rusty investigates and proposes a plan, and nothing is written or run until you approve it. |
+| `bypass` | No prompts except for protected files (below). Every other tool call runs as soon as the model makes it. |
 
-Set the mode via CLI:
+Set the mode when you start Rusty:
 
 ```bash
-rusty --permissions bypass
+rusty --permissions accept-edits
 ```
 
-Or in settings:
+In the TUI, Shift+Tab cycles default, accept-edits and plan.
 
-```json
-{
-  "permission_mode": "default"
-}
-```
+:::caution
+Bypass mode also skips the bash tool's check for paths outside the working directory, so bash commands can touch any file your user can. The file tools still refuse paths outside the working directory. There is no OS-level sandbox yet, so only use bypass in a disposable environment such as a container or VM.
+:::
+
+## What the Permissions Protect
+
+The permission modes and approval prompts are a check on what the model does, not a sandbox:
+
+- The file tools (`file_read`, `file_write`, `file_edit`, `apply_patch`, `grep`, `glob`) refuse paths outside the working directory, in every mode.
+- Bash commands run with your user's permissions. Outside bypass mode, Rusty asks before running a command that changes things, and refuses commands whose paths it can see lead outside the working directory.
+- Writes to protected files always ask, in every mode.
+
+### Protected Files
+
+In every mode, including accept-edits and bypass, the file tools ask before writing a protected file, and no allowlist entry skips that prompt. With no one to ask (a `--prompt` run, or a sub-agent), those writes are refused.
+
+A path is protected if any of its components (or run of components) matches one of these names:
+
+- Credentials: `.ssh`, `.gnupg`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`, `.netrc`, `.npmrc`, `.pypirc`, `.docker/config.json`, `.aws/credentials`, `.aws/config`, `.kube/config`
+- Shell start-up and user config: `.bashrc`, `.bash_profile`, `.bash_login`, `.bash_logout`, `.zshrc`, `.zprofile`, `.zshenv`, `.profile`, `.gitconfig`
+- Rusty's own settings: `.rusty`
+- Files that run code in a repository: `.envrc`, `.git/config`, `.git/hooks`, `.vscode`, `.github/workflows`, `.mcp.json`
+
+Matching is by whole path component, case-insensitive, never by substring. Symlinks are followed before the check, so a link inside the project that leads into `.git/hooks` is still protected.
+
+Bash commands are not covered by this check.
 
 ## Permission Levels
 
-Each tool has a permission level that determines what it can do:
+Each tool has a permission level:
 
 | Level | Description | Examples |
 |-------|-------------|----------|
-| `None` | No special permissions needed | `todowrite`, `agent`, `note`, `memory` |
+| `None` | No special permissions needed | `todowrite`, `note`, `memory`, `question`, `task_output`, `task_stop`, `enter_plan_mode`, `exit_plan_mode` |
 | `ReadOnly` | Can read but not modify | `file_read`, `grep`, `glob`, `web_fetch` |
-| `Write` | Can create or modify files | `file_write`, `file_edit`, `apply_patch` |
-| `Execute` | Can run system commands | `bash` (classified per-command) |
+| `Write` | Can create or modify files | `file_write`, `file_edit`, `apply_patch`, `agent` |
+| `Execute` | Can run system commands | `bash` (classified per command) |
+
+A read-only bash command counts as `ReadOnly`, and so does an `agent` call that starts a new explore sub-agent.
 
 ## Bash Command Classification
 
-The bash tool uses `classify_bash_command()` to determine permission level. Commands are classified as either read-only or requiring write/execute permissions.
+The bash tool uses `classify_bash_command()` to decide whether a command is read-only. Anything it doesn't recognise is treated as a command that changes things.
 
 ### Read-Only Commands
 
-These commands bypass write permissions and are auto-allowed:
+These run without asking. Outside bypass mode, the check for paths outside the working directory still applies to them.
 
-- `ls`, `cat`, `head`, `tail`, `wc`, `find`
-- `git status`, `git log`, `git diff`, `git show`
-- `cargo check`, `cargo test`, `cargo clippy`, `cargo build`
-- `npm list`, `npm test`, `yarn test`
-- Any command piped through read-only commands
+- `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `diff`, `stat`, `du`, `tree`, `pwd`, `which`, `whoami`, `date`, `uname`
+- `find` without `-exec` or `-ok`, `sed` without `-i` or `w`, `sort` without `-o`
+- `git status`, `git log`, `git diff`, `git show`, `git branch`, `git blame` and other git read commands
+- `cargo check`, `cargo test`, `cargo clippy`, `cargo tree`, `cargo fmt --check`
+- `npm list`, `npm view`, `pip list`, `pip show`, `docker ps`, `docker logs`
+- Pipelines and chains (`|`, `&&`, `;`) where every command is read-only
 
-### Write/Execute Commands
+### Commands That Ask
 
-These commands require explicit permission (in `default` mode):
+These need approval in `default` and `accept-edits` mode:
 
-- `git commit`, `git push`, `git checkout`
-- `rm`, `mv`, `cp`
-- `npm install`, `cargo run`
-- `docker`, `ssh`, `curl`
+- `git commit`, `git push`, `git checkout`, and any git command with `-C`, `--git-dir` or `--work-tree`
+- `rm`, `mv`, `cp`, `mkdir`, `touch`
+- `cargo build`, `cargo run`, `npm install`, `npm test`, `pip install`
+- `curl`, `ssh`, `python`, `node`, and anything else not on the read-only list
+- `env`, `printenv`, `eval`, `source`, `xargs`, `tee`
+- Any command with a redirect (`>`), a heredoc, command substitution (`$(...)`, backticks), globs, variables or `..`
 
 ## Allowlists
 
 ### Permanent Allowlist
 
-To permanently allow specific tools without prompting, add them to the `allowed_tools` array in `~/.rusty/settings.json`:
+Choosing "Allow Always" at a prompt saves an entry to the `allowed_tools` array in `~/.rusty/settings.json`. You can also add entries by hand:
 
 ```json
 {
   "allowed_tools": [
-    "bash:git status",
-    "bash:cargo check",
-    "bash:npm test"
+    "bash:cmd:git status",
+    "bash:cmd:cargo check",
+    "file_write"
   ]
 }
 ```
 
-The format is `tool_name:exact_invocation_prefix`. The allowlist matches the beginning of the tool invocation.
+Bash entries are `bash:cmd:` followed by the exact command. An entry matches only that exact command string, not commands that start with it. Entries for other tools are the bare tool name. Older entries such as `bash:git status` never match, so those commands prompt again.
+
+Some bash commands are never saved and never match an entry: commands with `;`, `|`, `&`, redirects, globs, `~`, `..`, variables or command substitution, a leading `VAR=value`, or `bash -c`-style forms. For these, "Allow Always" works like "Allow Once".
+
+Use `/permissions` to list the saved entries and `/permissions remove <entry>` to revoke one.
 
 ### Session Allowlist
 
-During a session, when you choose "Allow for this session" at a permission prompt, that tool is allowed for the remainder of the session. Session allowlist entries are not persisted across sessions.
+When you choose "Allow Session" at a prompt, matching calls are allowed for the rest of the session. Session entries are not saved.
 
 ## Permission Decision Flow
 
-When a tool is invoked, Rusty checks permissions in this order:
+When a tool is called, Rusty checks permissions in this order:
 
-1.  **Bypass mode** -- If permission mode is `bypass`, allow immediately.
-2.  **Plan mode** -- If permission mode is `plan`, allow only read-only tools and `exit_plan_mode`; deny everything else, even in bypass mode.
-3.  **Read-only or None level** -- Tools with `ReadOnly` or `None` permission levels are always allowed.
-4.  **AcceptEdits + Write** -- If mode is `accept-edits` and tool level is `Write`, allow without prompting.
-5.  **Permanent allowlist** -- Check if the tool invocation matches an entry in `allowed_tools`.
-6.  **Session allowlist** -- Check if the user previously allowed this tool in the current session.
-7.  **Interactive prompt** -- In TUI mode, prompt the user with options: Allow Once, Allow Session, Allow Always, or Deny.
-8.  **Default deny** -- In headless mode without an interactive callback, deny.
+1.  **Plan mode** -- If Rusty is planning, allow only read-only tools, `None`-level tools and `exit_plan_mode`. Deny everything else, whatever mode the session was in before.
+2.  **Protected files** -- A write to a protected file always goes to the prompt, in every mode, and no allowlist skips it. With no prompt available (for example a `--prompt` run), it's denied.
+3.  **Bypass mode** -- If the mode is `bypass`, allow everything else.
+4.  **Read-only or None level** -- Tools at the `ReadOnly` or `None` level are allowed.
+5.  **Accept-edits + Write** -- If the mode is `accept-edits` and the tool level is `Write`, allow without prompting.
+6.  **Permanent allowlist** -- Allow if the call matches an entry in `allowed_tools`.
+7.  **Session allowlist** -- Allow if you allowed this call earlier in the session.
+8.  **Prompt** -- Ask you. With no prompt available, deny.
 
-### User-Facing Prompt Options
+### Prompt Options
 
-When an interactive prompt appears, the user can choose:
+When a prompt appears, you can choose:
 
 | Option | Description |
 |--------|-------------|
-| Allow Once | Allow this single invocation |
-| Allow Session | Allow for the remainder of this session |
-| Allow Always | Permanently add to `allowed_tools` in settings |
-| Deny | Block this invocation |
+| Allow Once | Allow this single call |
+| Allow Session | Allow for the rest of this session |
+| Allow Always | Save to `allowed_tools` in settings |
+| Deny | Block this call. You can add a note telling Rusty what to do instead. |
 
 ## Plan Mode
 
