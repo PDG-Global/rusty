@@ -731,6 +731,43 @@ pub fn permission_mode_description(mode: rusty_core::PermissionMode) -> &'static
     }
 }
 
+/// Read at most 4 KB of a small regular file, or `None`. The workspace is
+/// writable by the agent, so `.git` and `HEAD` may be a FIFO (which would
+/// block a plain read forever), a device or something huge. The file is
+/// opened non-blocking where the platform allows, and its type is checked on
+/// the open handle, so swapping it between the check and the open can't
+/// block either.
+fn read_small_file(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        opts.custom_flags(0o4000); // O_NONBLOCK
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        opts.custom_flags(0x0004); // O_NONBLOCK
+    }
+    let file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(4096).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
 /// The git branch checked out in `dir` or the nearest parent with a `.git`:
 /// the branch name, or a short commit id when HEAD is detached. Reads the
 /// HEAD file directly (no `git` process), following a worktree's `gitdir:`.
@@ -741,7 +778,7 @@ pub fn git_branch_for(dir: &std::path::Path) -> Option<String> {
         let git_dir = if dot_git.is_dir() {
             Some(dot_git)
         } else if dot_git.is_file() {
-            let text = std::fs::read_to_string(&dot_git).ok()?;
+            let text = read_small_file(&dot_git)?;
             let rel = text.trim().strip_prefix("gitdir:")?.trim();
             let p = std::path::Path::new(rel);
             Some(if p.is_absolute() { p.to_path_buf() } else { d.join(p) })
@@ -749,7 +786,7 @@ pub fn git_branch_for(dir: &std::path::Path) -> Option<String> {
             None
         };
         if let Some(git_dir) = git_dir {
-            let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+            let head = read_small_file(&git_dir.join("HEAD"))?;
             return parse_git_head(&head);
         }
         cur = d.parent();
@@ -3146,6 +3183,43 @@ mod tests {
         std::fs::create_dir_all(&wt).unwrap();
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
         assert_eq!(git_branch_for(&wt).as_deref(), Some("other"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_branch_never_blocks_on_a_fifo_or_reads_a_huge_head() {
+        use super::git_branch_for;
+        let root = std::env::temp_dir().join(format!("rusty-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mkfifo = |p: &std::path::Path| {
+            let ok = std::process::Command::new("mkfifo").arg(p).status().unwrap().success();
+            assert!(ok, "mkfifo {}", p.display());
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = root.clone();
+        std::thread::spawn(move || {
+            // HEAD is a FIFO.
+            let repo = r.join("fifo-head");
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            mkfifo(&repo.join(".git/HEAD"));
+            let a = git_branch_for(&repo);
+            // .git is a FIFO (where a worktree's gitdir: file would be).
+            let wt = r.join("fifo-dotgit");
+            std::fs::create_dir_all(&wt).unwrap();
+            mkfifo(&wt.join(".git"));
+            let b = git_branch_for(&wt);
+            // HEAD is huge: only the first 4 KB are read, which isn't a valid HEAD.
+            let big = r.join("big-head");
+            std::fs::create_dir_all(big.join(".git")).unwrap();
+            std::fs::write(big.join(".git/HEAD"), "z".repeat(1 << 20)).unwrap();
+            let c = git_branch_for(&big);
+            tx.send((a, b, c)).unwrap();
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("git_branch_for blocked");
+        assert_eq!(got, (None, None, None));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
