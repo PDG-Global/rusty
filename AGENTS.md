@@ -81,7 +81,7 @@ All LLM communication is streaming-first. The provider yields `Stream<Item = Res
 | `file_write.rs` | `file_write` | Write | Create/overwrite files, auto-creates parent dirs. Path sandbox. |
 | `file_edit.rs` | `file_edit` | Write | Exact string match-and-replace editing. Path sandbox. |
 | `apply_patch.rs` | `apply_patch` | Write | Apply unified diff patches. Supports `*** Begin Patch` / `*** End Patch` format with `*** Add File`, `*** Update File`, `*** Delete File` sections. Fuzzy matching for context lines (3-line search window). Uses `similar` crate for diff stats. Path sandbox. |
-| `bash.rs` | `bash` | Classified per-command | Execute shell commands. Each command runs in its own process group, killed on timeout or cancel. Read-only commands (ls, git status, cargo check, etc.) bypass write permissions via `classify_bash_command`. Path sandboxing: blocks commands with absolute paths or redirect targets outside the working directory. |
+| `bash.rs` | `bash` | Classified per-command | Execute shell commands. Each command runs in its own process group, killed on timeout or cancel. Read-only commands (ls, git status, git diff, cargo tree, etc.) skip the prompt via `classify_bash_command`; commands that compile or run project code (cargo check, cargo test) ask. Path sandboxing: blocks commands with absolute paths or redirect targets outside the working directory. |
 | `grep.rs` | `grep` | ReadOnly | Regex search across files with glob filtering. Caps at 200 results. Skips binary extensions. |
 | `glob.rs` | `glob` | ReadOnly | File pattern matching. |
 | `web_fetch.rs` | `web_fetch` | ReadOnly | Fetch URLs via reqwest (30s timeout). Configurable max_length (default 10000 chars). Comprehensive SSRF protection (see Security section). |

@@ -391,11 +391,11 @@ fn classify_single_command(cmd: &str) -> BashClassification {
     // Commands that are always safe (read-only)
     match bin {
         "ls" | "cat" | "grep" | "rg" | "wc" | "head" | "tail" | "echo" | "pwd" | "which"
-        | "whoami" | "date" | "uname" | "file" | "stat" | "du" | "df" | "tree" | "less"
-        | "more" | "type" | "help" | "man" | "info" | "true" | "false" | "test" | "[" | "diff"
-        | "comm" | "uniq" | "cut" | "tr" | "basename" | "dirname" | "realpath" | "readlink"
-        | "hostname" | "id" | "groups" | "tty" | "stty" | "clear" | "history" | "strings"
-        | "hexdump" | "od" | "xxd" | "md5sum" | "sha256sum" => {
+        | "whoami" | "date" | "uname" | "file" | "stat" | "du" | "df" | "less" | "more"
+        | "type" | "help" | "man" | "info" | "true" | "false" | "test" | "[" | "diff" | "comm"
+        | "cut" | "tr" | "basename" | "dirname" | "realpath" | "readlink" | "hostname" | "id"
+        | "groups" | "tty" | "stty" | "clear" | "history" | "strings" | "hexdump" | "od"
+        | "xxd" | "md5sum" | "sha256sum" => {
             return BashClassification::ReadOnly;
         }
         // sed: read-only unless -i (in-place edit) or w (write to file)
@@ -442,6 +442,14 @@ fn classify_single_command(cmd: &str) -> BashClassification {
             if full.contains("-exec") || full.contains("-ok") {
                 return BashClassification::Execute;
             }
+            // -delete removes files; -fprint, -fprint0, -fprintf and -fls
+            // write their output to a file.
+            if parts[1..]
+                .iter()
+                .any(|a| *a == "-delete" || a.starts_with("-fprint") || *a == "-fls")
+            {
+                return BashClassification::Write;
+            }
             return BashClassification::ReadOnly;
         }
         // command: read-only only for -v/-V (query), otherwise executes
@@ -454,7 +462,26 @@ fn classify_single_command(cmd: &str) -> BashClassification {
         // sort: read-only unless -o (output to file)
         "sort" => {
             let full = parts[1..].join(" ");
+            // --compress-program runs the named program.
+            if full.contains("--compress") {
+                return BashClassification::Execute;
+            }
             if full.contains("-o") {
+                return BashClassification::Write;
+            }
+            return BashClassification::ReadOnly;
+        }
+        // tree: read-only unless -o (output to file)
+        "tree" => {
+            if parts[1..].iter().any(|a| a.starts_with("-o")) {
+                return BashClassification::Write;
+            }
+            return BashClassification::ReadOnly;
+        }
+        // uniq: a second file argument is an output file
+        "uniq" => {
+            let operands = parts[1..].iter().filter(|a| !a.starts_with('-')).count();
+            if operands >= 2 {
                 return BashClassification::Write;
             }
             return BashClassification::ReadOnly;
@@ -472,9 +499,14 @@ fn classify_single_command(cmd: &str) -> BashClassification {
         return classify_cargo_subcommand(&parts[1..]);
     }
 
-    // npm/npx subcommands
-    if bin == "npm" || bin == "npx" {
+    // npm subcommands
+    if bin == "npm" {
         return classify_npm_subcommand(&parts[1..]);
+    }
+
+    // npx runs a package, fetching it first if needed
+    if bin == "npx" {
+        return BashClassification::Execute;
     }
 
     // pip subcommands
@@ -558,12 +590,134 @@ fn classify_git_subcommand(args: &[&str]) -> BashClassification {
         return BashClassification::Write;
     }
 
+    let rest = &args[1..];
+
+    // Options that run a program: --upload-pack / --receive-pack / --exec
+    // (ls-remote, archive --remote) and grep's -O / --open-files-in-pager.
+    if rest.iter().any(|a| {
+        a.starts_with("--upload-pack")
+            || a.starts_with("--receive-pack")
+            || a.starts_with("--exec")
+            || (sub == "grep" && (a.starts_with("-O") || a.starts_with("--open-files")))
+    }) {
+        return BashClassification::Execute;
+    }
+
+    // --output=<file> (diff, log, show and friends) writes wherever it
+    // points. Git accepts unambiguous prefixes of long options, so any
+    // `--out…` counts.
+    if rest.iter().any(|a| a.starts_with("--out")) {
+        return BashClassification::Write;
+    }
+
     match sub {
+        "branch" => classify_git_listing(rest, GIT_BRANCH_LIST_FLAGS),
+        "tag" => classify_git_listing(rest, GIT_TAG_LIST_FLAGS),
+        "remote" => classify_git_remote(rest),
         // Read-only git subcommands
-        "status" | "log" | "diff" | "show" | "branch" | "tag" | "remote" | "blame" | "shortlog"
-        | "describe" | "rev-parse" | "rev-list" | "ls-files" | "ls-remote" | "ls-tree"
-        | "cat-file" | "for-each-ref" | "symbolic-ref" | "name-rev" | "count-objects"
-        | "version" | "help" | "archive" | "grep" => BashClassification::ReadOnly,
+        "status" | "log" | "diff" | "show" | "blame" | "shortlog" | "describe" | "rev-parse"
+        | "rev-list" | "ls-files" | "ls-remote" | "ls-tree" | "cat-file" | "for-each-ref"
+        | "symbolic-ref" | "name-rev" | "count-objects" | "version" | "help" | "grep" => {
+            BashClassification::ReadOnly
+        }
+        _ => BashClassification::Write,
+    }
+}
+
+/// Flags that keep `git branch` a listing. Anything else (a name to create,
+/// -d, -m, -c, -u, --edit-description…) changes the repository.
+const GIT_BRANCH_LIST_FLAGS: &[&str] = &[
+    "-a",
+    "--all",
+    "-r",
+    "--remotes",
+    "-v",
+    "-vv",
+    "--verbose",
+    "--show-current",
+    "--list",
+    "-l",
+    "-i",
+    "--ignore-case",
+    "--no-color",
+    "--color",
+    "--no-column",
+    "--column",
+    "--no-abbrev",
+    "--abbrev",
+    "--sort",
+    "--format",
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+];
+
+/// Flags that keep `git tag` a listing. Anything else (a name to create,
+/// -d, -a, -s, -f, -m…) changes the repository.
+const GIT_TAG_LIST_FLAGS: &[&str] = &[
+    "-l",
+    "--list",
+    "-n",
+    "-i",
+    "--ignore-case",
+    "--no-color",
+    "--color",
+    "--no-column",
+    "--column",
+    "--sort",
+    "--format",
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+];
+
+/// Flags in the lists above that take the next argument as a commit.
+const GIT_LIST_VALUE_FLAGS: &[&str] = &[
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+];
+
+/// `git branch` / `git tag` are read-only only in their listing forms: every
+/// flag is a listing flag, and a bare argument is either the commit after a
+/// value flag or a pattern after `--list` / `-l`.
+fn classify_git_listing(args: &[&str], allowed: &[&str]) -> BashClassification {
+    let listing = args.iter().any(|a| *a == "--list" || *a == "-l");
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a.starts_with('-') {
+            let name = a.split('=').next().unwrap_or(a);
+            // `-n<num>` (tag: lines of annotation to show)
+            let is_n = allowed.contains(&"-n")
+                && a.starts_with("-n")
+                && a[2..].bytes().all(|b| b.is_ascii_digit());
+            if !allowed.contains(&name) && !is_n {
+                return BashClassification::Write;
+            }
+            if GIT_LIST_VALUE_FLAGS.contains(&a) {
+                i += 1; // the commit it takes
+            }
+        } else if !listing {
+            return BashClassification::Write;
+        }
+        i += 1;
+    }
+    BashClassification::ReadOnly
+}
+
+/// `git remote` is read-only for listing (`-v`), `show` and `get-url`.
+fn classify_git_remote(args: &[&str]) -> BashClassification {
+    match args.first() {
+        None => BashClassification::ReadOnly,
+        Some(&"-v") | Some(&"--verbose") if args.len() == 1 => BashClassification::ReadOnly,
+        Some(&"show") | Some(&"get-url") => BashClassification::ReadOnly,
         _ => BashClassification::Write,
     }
 }
@@ -583,9 +737,12 @@ fn classify_cargo_subcommand(args: &[&str]) -> BashClassification {
     }
 
     match sub {
-        "check" | "clippy" | "test" | "doc" | "tree" | "metadata" | "version" | "help"
-        | "search" | "verify-project" | "locate-project" | "manifest" | "read-manifest"
-        | "rustc" | "rustdoc" => BashClassification::ReadOnly,
+        "tree" | "metadata" | "version" | "help" | "search" | "verify-project"
+        | "locate-project" => BashClassification::ReadOnly,
+        // These compile the package, which runs its build scripts and proc
+        // macros (and, for test, the tests themselves): project code.
+        "check" | "clippy" | "test" | "doc" | "rustc" | "rustdoc" | "build" | "run" | "bench"
+        | "b" | "c" | "t" | "r" | "d" => BashClassification::Execute,
         _ => BashClassification::Write,
     }
 }
@@ -596,9 +753,21 @@ fn classify_npm_subcommand(args: &[&str]) -> BashClassification {
         None => return BashClassification::ReadOnly,
     };
 
+    let rest = &args[1..];
     match sub {
-        "list" | "ls" | "outdated" | "view" | "info" | "search" | "whoami" | "version" | "help"
-        | "config" | "prefix" | "root" | "bin" => BashClassification::ReadOnly,
+        "list" | "ls" | "outdated" | "view" | "info" | "search" | "whoami" | "help" | "prefix"
+        | "root" | "bin" => BashClassification::ReadOnly,
+        // Bare `npm version` prints versions; with an argument it bumps the
+        // version, commits and tags.
+        "version" if rest.iter().all(|a| a.starts_with('-')) => BashClassification::ReadOnly,
+        // `config list` hides tokens; `config get` can print one, and
+        // `config set` / `delete` / `edit` write ~/.npmrc.
+        "config"
+            if matches!(rest.first(), Some(&"list") | Some(&"ls"))
+                && !rest.iter().any(|a| a.starts_with("--json")) =>
+        {
+            BashClassification::ReadOnly
+        }
         _ => BashClassification::Write,
     }
 }
@@ -811,16 +980,191 @@ mod tests {
             BashClassification::ReadOnly
         );
         assert_eq!(
-            classify_bash_command("cargo check"),
-            BashClassification::ReadOnly
-        );
-        assert_eq!(
-            classify_bash_command("cargo test"),
+            classify_bash_command("cargo tree"),
             BashClassification::ReadOnly
         );
         assert_eq!(
             classify_bash_command("npm list"),
             BashClassification::ReadOnly
+        );
+    }
+
+    fn assert_class(cases: &[&str], want: BashClassification) {
+        for c in cases {
+            assert_eq!(classify_bash_command(c), want, "{c}");
+        }
+    }
+
+    #[test]
+    fn git_output_options_write_files() {
+        assert_class(
+            &[
+                "git diff --output=.git/hooks/pre-commit",
+                "git diff --output .envrc",
+                "git log -1 --format=x --output=.envrc",
+                "git show --outp=out.txt HEAD",
+                "git archive -o out.tar HEAD",
+                "git archive HEAD",
+            ],
+            BashClassification::Write,
+        );
+        assert_class(
+            &["git diff --stat", "git log -1 --format=%H", "git show HEAD"],
+            BashClassification::ReadOnly,
+        );
+    }
+
+    #[test]
+    fn git_options_that_run_programs_execute() {
+        assert_class(
+            &[
+                "git ls-remote --upload-pack=touch origin",
+                "git grep -Ovim foo",
+                "git grep --open-files-in-pager=vim foo",
+            ],
+            BashClassification::Execute,
+        );
+        assert_class(
+            &["git ls-remote origin", "git grep -n foo"],
+            BashClassification::ReadOnly,
+        );
+    }
+
+    #[test]
+    fn git_branch_tag_remote_read_only_only_when_listing() {
+        assert_class(
+            &[
+                "git branch",
+                "git branch -a",
+                "git branch -vv",
+                "git branch --show-current",
+                "git branch --list feat",
+                "git branch -r --contains HEAD",
+                "git branch --sort=-committerdate --format=%(refname)",
+                "git tag",
+                "git tag -l",
+                "git tag --list v1",
+                "git tag -n5",
+                "git tag --points-at HEAD",
+                "git remote",
+                "git remote -v",
+                "git remote show origin",
+                "git remote get-url origin",
+            ],
+            BashClassification::ReadOnly,
+        );
+        assert_class(
+            &[
+                "git branch new-feature",
+                "git branch -d old",
+                "git branch -m a b",
+                "git branch --list -D old",
+                "git branch -u origin/main",
+                "git branch --edit-description",
+                "git tag v9",
+                "git tag -a v9 -m msg",
+                "git tag -d v1",
+                "git remote add x https://example.com/r.git",
+                "git remote set-url origin https://example.com/r.git",
+                "git remote remove origin",
+                "git remote update",
+                "git remote -v add x y",
+            ],
+            BashClassification::Write,
+        );
+    }
+
+    #[test]
+    fn cargo_commands_that_compile_execute() {
+        assert_class(
+            &[
+                "cargo check",
+                "cargo clippy --all-targets",
+                "cargo test",
+                "cargo doc",
+                "cargo rustc",
+                "cargo rustdoc",
+                "cargo build",
+                "cargo run",
+                "cargo bench",
+                "cargo t",
+            ],
+            BashClassification::Execute,
+        );
+        assert_class(
+            &[
+                "cargo tree",
+                "cargo metadata --format-version 1",
+                "cargo version",
+                "cargo help",
+                "cargo search serde",
+                "cargo locate-project",
+                "cargo verify-project",
+                "cargo fmt --check",
+            ],
+            BashClassification::ReadOnly,
+        );
+        assert_class(
+            &["cargo fmt", "cargo manifest", "cargo read-manifest"],
+            BashClassification::Write,
+        );
+    }
+
+    #[test]
+    fn npm_read_only_forms_are_narrow() {
+        assert_class(
+            &[
+                "npm version",
+                "npm version --json",
+                "npm config list",
+                "npm config ls -l",
+            ],
+            BashClassification::ReadOnly,
+        );
+        assert_class(
+            &[
+                "npm version patch",
+                "npm config set registry https://example.com",
+                "npm config get registry",
+                "npm config delete registry",
+                "npm config edit",
+                "npm config",
+                "npm config list --json",
+            ],
+            BashClassification::Write,
+        );
+        assert_class(
+            &["npx list", "npx ls", "npx cowsay"],
+            BashClassification::Execute,
+        );
+    }
+
+    #[test]
+    fn file_writing_options_of_listing_tools() {
+        assert_class(
+            &[
+                "find . -name x -delete",
+                "find . -fprint out.txt",
+                "find . -fprintf out.txt %p",
+                "find . -fls out.txt",
+                "tree -o out.txt",
+                "uniq in.txt out.txt",
+                "sort -o out.txt in.txt",
+            ],
+            BashClassification::Write,
+        );
+        assert_class(
+            &["sort --compress-program=gzip in.txt"],
+            BashClassification::Execute,
+        );
+        assert_class(
+            &[
+                "find . -name x",
+                "tree -L 2",
+                "uniq -c in.txt",
+                "sort in.txt",
+            ],
+            BashClassification::ReadOnly,
         );
     }
 
@@ -836,14 +1180,6 @@ mod tests {
         );
         assert_eq!(
             classify_bash_command("git commit -m msg"),
-            BashClassification::Write
-        );
-        assert_eq!(
-            classify_bash_command("cargo build"),
-            BashClassification::Write
-        );
-        assert_eq!(
-            classify_bash_command("cargo run"),
             BashClassification::Write
         );
         assert_eq!(
