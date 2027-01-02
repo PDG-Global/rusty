@@ -98,6 +98,7 @@ async fn run_loop(
                             role: MessageRole::User,
                             content: input.clone(),
                             tool_blocks: vec![],
+                            footer: None,
                         });
                         app.history.push(input.clone());
                         app.history_idx = None;

@@ -3,7 +3,7 @@
 
 use ratatui::{
     buffer::Buffer,
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
@@ -221,6 +221,7 @@ fn dim_screen(area: Rect, buf: &mut Buffer) {
 }
 
 pub fn draw(app: &mut AppState, area: Rect, buf: &mut Buffer) {
+    app.track_turn();
     let layout_mode = crate::app::LayoutMode::from_width(area.width);
 
     // Horizontal split: main area | sidebar (only in Full mode)
@@ -241,7 +242,7 @@ pub fn draw(app: &mut AppState, area: Rect, buf: &mut Buffer) {
 
     // Dynamically size the input area based on content length.
     // 2 border rows + ceil(text_width / inner_width) content rows, clamped to [3..8].
-    let inner_width = main_area.width.saturating_sub(2).max(1) as usize;
+    let inner_width = main_area.width.saturating_sub(4).max(1) as usize; // borders + "› "
     let text_len = if app.input.is_empty() {
         28 // placeholder "Type a message or / for commands..."
     } else {
@@ -275,9 +276,15 @@ pub fn draw(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         None => input_height,
     };
 
+    // The working line sits above the input while a reply streams.
+    let working_height: u16 = if app.is_streaming && prompt_panel.is_none() { 1 } else { 0 };
+
     let mut constraints = vec![Constraint::Min(1)]; // Chat area
     if todo_height > 0 {
         constraints.push(Constraint::Length(todo_height)); // Todo panel
+    }
+    if working_height > 0 {
+        constraints.push(Constraint::Length(working_height));
     }
     constraints.push(Constraint::Length(input_height)); // Input area (or permission prompt)
     constraints.push(Constraint::Length(1)); // Status bar
@@ -292,6 +299,10 @@ pub fn draw(app: &mut AppState, area: Rect, buf: &mut Buffer) {
     idx += 1;
     if todo_height > 0 {
         draw_todos(app, chunks[idx], buf);
+        idx += 1;
+    }
+    if working_height > 0 {
+        draw_working_line(app, chunks[idx], buf);
         idx += 1;
     }
     let input_area_idx = idx;
@@ -360,6 +371,33 @@ pub fn draw(app: &mut AppState, area: Rect, buf: &mut Buffer) {
 }
 
 const RUST: Color = Color::Rgb(184, 80, 31);
+/// Accent: prompts, the working line, the input border when ready.
+const ACCENT: Color = Color::Rgb(224, 112, 58);
+/// Secondary text: tool results, hints, the thinking line.
+const MUTED: Color = Color::Rgb(138, 138, 138);
+/// Faint chrome: table borders, the input border while working.
+const FAINT: Color = Color::Rgb(77, 77, 77);
+/// Table borders: visible but quieter than the text.
+const TABLE_RULE: Color = Color::Rgb(102, 102, 102);
+const OK_GREEN: Color = Color::Rgb(127, 196, 127);
+const ERR_RED: Color = Color::Rgb(229, 115, 115);
+const CODE_FG: Color = Color::Rgb(240, 180, 130);
+const CODE_BLOCK_BG: Color = Color::Rgb(30, 30, 30);
+const CODE_BLOCK_FG: Color = Color::Rgb(230, 230, 230);
+const USER_BG: Color = Color::Rgb(34, 34, 34);
+const ADD_BG: Color = Color::Rgb(24, 58, 34);
+const ADD_FG: Color = Color::Rgb(182, 227, 182);
+const DEL_BG: Color = Color::Rgb(61, 28, 28);
+const DEL_FG: Color = Color::Rgb(240, 180, 180);
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+fn spinner_frame() -> &'static str {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    SPINNER[(ms / 100) as usize % SPINNER.len()]
+}
 
 /// The Rusty mascot, ten rows tall, as styled spans (no indent).
 fn mascot_rows() -> Vec<Vec<Span<'static>>> {
@@ -620,7 +658,14 @@ fn streaming_clean_end(text: &str, use_tools: bool) -> usize {
         {
             seen_indicator = true;
         }
-        if !in_code_block && !seen_indicator && !is_table_row(line) && !is_table_separator(line) {
+        // Not after a blank line either: whether a heading adds its own blank
+        // line depends on the line before it, which must be in the same render.
+        if !in_code_block
+            && !seen_indicator
+            && !line.trim().is_empty()
+            && !is_table_row(line)
+            && !is_table_separator(line)
+        {
             best = offset;
         }
     }
@@ -715,11 +760,12 @@ fn render_streaming_tail(app: &mut AppState, width: usize, lines: &mut Vec<Line<
 }
 
 fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Gray));
-
-    let inner = block.inner(area);
+    // No frame: the conversation uses the full width, less one column on
+    // the right for the scrollbar.
+    let inner = Rect {
+        width: area.width.saturating_sub(1),
+        ..area
+    };
 
     // Keep the viewport height in sync with the real rendered area so scroll
     // math uses the correct value.
@@ -737,6 +783,35 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
     // layout when the fingerprint matches; only a changed message (or a
     // resize, which changes the width in the fingerprint) re-renders.
     // The streaming tail below is rendered fresh every frame.
+    let mut think_lines: Vec<Line<'static>> = Vec::new();
+    // Thinking: one quiet line, the text itself behind ctrl+o.
+    let think_style = Style::default().fg(MUTED).add_modifier(Modifier::ITALIC);
+    let thinking_body = if app.is_thinking {
+        let label = if app.thinking_expanded { "Thinking… · ctrl+o to hide" } else { "Thinking… · ctrl+o to show" };
+        think_lines.push(Line::from(Span::styled(format!("  {label}"), think_style)));
+        app.thinking_expanded.then(|| app.thinking_text.clone())
+    } else if app.thinking_line_count > 0 {
+        let secs = crate::app::duration_label(app.thinking_secs.max(1));
+        let key = if app.thinking_expanded { "ctrl+o to hide" } else { "ctrl+o to show" };
+        think_lines.push(Line::from(Span::styled(format!("  Thought for {secs} · {key}"), think_style)));
+        app.thinking_expanded.then(|| app.saved_thinking.clone())
+    } else {
+        None
+    };
+    if let Some(body) = thinking_body {
+        for line in body.lines() {
+            for wline in wrap_text(&format!("    {line}"), width, "    ") {
+                think_lines.push(Line::from(Span::styled(wline, think_style)));
+            }
+        }
+    }
+    if app.is_thinking || app.thinking_line_count > 0 {
+        think_lines.push(Line::from(""));
+    }
+
+    // It belongs to the latest turn: show it under the last user message.
+    let think_after = app.messages.iter().rposition(|m| m.role == MessageRole::User);
+
     let messages = &app.messages;
     let cache = &mut app.chat_render_cache;
     // Drop entries for messages that no longer exist (/clear, compaction,
@@ -752,14 +827,17 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
                 && entry.tool_block_count == msg.tool_blocks.len()
             {
                 lines.extend(entry.lines.iter().cloned());
+                if think_after == Some(idx) {
+                    lines.append(&mut think_lines);
+                }
                 continue;
             }
         }
         let (prefix, base_style) = match msg.role {
             MessageRole::User => (
-                "> ",
+                "› ",
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
             ),
             MessageRole::Assistant => ("  ", Style::default().fg(Color::White)),
@@ -772,11 +850,18 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         } else {
             render_content(&msg.content, prefix, base_style, &mut msg_lines, width, true, has_content_above);
         }
-        // Thin separator between messages
-        msg_lines.push(Line::from(Span::styled(
-            "\u{2500}".repeat(width.min(80)),
-            Style::default().fg(Color::DarkGray),
-        )));
+        if msg.role == MessageRole::User {
+            user_band(&mut msg_lines, width);
+        }
+        if let Some(footer) = &msg.footer {
+            msg_lines.push(Line::from(""));
+            msg_lines.push(Line::from(Span::styled(
+                format!("  ✓ {footer}"),
+                Style::default().fg(MUTED),
+            )));
+        }
+        // A blank line between messages.
+        msg_lines.push(Line::from(""));
         if cache.len() <= idx {
             cache.resize_with(idx + 1, || None);
         }
@@ -787,74 +872,15 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
             lines: msg_lines.clone(),
         });
         lines.extend(msg_lines);
-    }
-    // Thinking text — collapsed or expanded
-    if app.is_thinking {
-        let think_style = Style::default()
-            .fg(Color::Gray)
-            .add_modifier(Modifier::ITALIC);
-        let count = app.thinking_text.lines().count();
-        if app.thinking_expanded && !app.thinking_text.is_empty() {
-            lines.push(Line::from(Span::styled(
-                format!("  thinking... ({}, ctrl+o to collapse)", crate::app::lines_label(count)),
-                think_style,
-            )));
-            for line in app.thinking_text.lines() {
-                let wrapped = wrap_text(&format!("    {line}"), width, "    ");
-                for wline in wrapped {
-                    lines.push(Line::from(Span::styled(
-                        wline,
-                        Style::default()
-                            .fg(Color::Gray)
-                            .add_modifier(Modifier::ITALIC),
-                    )));
-                }
-            }
-        } else {
-            let label = if count > 0 {
-                format!("  thinking... ({}, ctrl+o to expand)", crate::app::lines_label(count))
-            } else {
-                "  thinking...".to_string()
-            };
-            lines.push(Line::from(Span::styled(label, think_style)));
+        if think_after == Some(idx) {
+            lines.append(&mut think_lines);
         }
-        lines.push(Line::from(""));
-    } else if app.thinking_line_count > 0 {
-        let think_style = Style::default().fg(Color::Gray);
-        if app.thinking_expanded && !app.saved_thinking.is_empty() {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  thought ({}, ctrl+o to collapse)",
-                    crate::app::lines_label(app.thinking_line_count)
-                ),
-                think_style,
-            )));
-            for line in app.saved_thinking.lines() {
-                let wrapped = wrap_text(&format!("    {line}"), width, "    ");
-                for wline in wrapped {
-                    lines.push(Line::from(Span::styled(wline, think_style)));
-                }
-            }
-        } else {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  thought ({}, ctrl+o to expand)",
-                    crate::app::lines_label(app.thinking_line_count)
-                ),
-                think_style,
-            )));
-        }
-        lines.push(Line::from(""));
     }
-
+    lines.append(&mut think_lines);
     // Streaming text — only the stable prefix is cached; the open tail
     // (partial line, code block, table, tool indicator) renders fresh.
     if app.is_streaming && !app.streaming_text.is_empty() {
         render_streaming_tail(app, width, &mut lines);
-        lines.push(Line::from(Span::styled(
-            "  \u{2588}",
-            Style::default().fg(Color::Green),
-        )));
     }
 
     // Scroll — use absolute anchor if user has scrolled, otherwise auto-scroll to bottom
@@ -870,25 +896,6 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
 
     let content_overflows = lines.len() > visible_height;
     let total_lines = lines.len();
-
-    // Title shows scroll hint when content overflows so users know how to
-    // navigate. Mouse wheel does not work in all terminals, so keyboard hints
-    // are essential.
-    let title = if content_overflows || app.is_user_scrolled {
-        Line::from(vec![
-            Span::styled("rusty", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            Span::styled(" — PgUp/PgDn · Shift+Up/Down scroll", Style::default().fg(Color::DarkGray)),
-        ])
-    } else {
-        Line::from(Span::styled(
-            "rusty",
-            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-        ))
-    };
-    block
-        .title(title)
-        .title_alignment(Alignment::Right)
-        .render(area, buf);
 
     // Clamp each line's display width to the inner area so content can't
     // overflow into the border.  Walk spans left-to-right, accumulating
@@ -967,6 +974,7 @@ fn render_content(
     let first_indent = if is_content_start { prefix } else { "  " };
     let msg_lines: Vec<&str> = content.lines().collect();
     let mut in_code_block = false;
+    let mut code_w = 0;
 
     // Collect table rows for batch rendering
     let mut table_buf: Vec<Vec<String>> = Vec::new();
@@ -1032,24 +1040,18 @@ fn render_content(
                 table_aligns.clear();
             }
             in_code_block = !in_code_block;
-            let wrapped = wrap_text(&format!("  {line_str}"), width, "");
-            for wline in wrapped {
-                lines.push(Line::from(Span::styled(
-                    wline,
-                    Style::default().fg(Color::Gray),
-                )));
+            if in_code_block {
+                code_w = code_block_width(&msg_lines, i, width);
+                let lang = line_str.trim_start_matches('`').trim();
+                if !lang.is_empty() {
+                    lines.push(Line::from(Span::styled(format!("  {lang}"), Style::default().fg(MUTED))));
+                }
             }
             continue;
         }
 
         if in_code_block {
-            let wrapped = wrap_text(&format!("  {line_str}"), width, "    ");
-            for wline in wrapped {
-                lines.push(Line::from(Span::styled(
-                    wline,
-                    Style::default().fg(Color::LightGreen),
-                )));
-            }
+            push_code_line(line_str, code_w, lines);
             continue;
         }
 
@@ -1080,13 +1082,12 @@ fn render_content(
 
         // ATX headings: # through ######
         if let Some(heading) = parse_atx_heading(line_str) {
-            let style = match heading.level {
-                1 => base_style.fg(Color::White).add_modifier(Modifier::BOLD),
-                2 => base_style.fg(Color::LightCyan).add_modifier(Modifier::BOLD),
-                _ => base_style.fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            };
-            // Add blank line before heading (unless it's the first content)
-            if has_content_above || !lines.is_empty() || !is_content_start {
+            let _ = heading.level;
+            let style = base_style.fg(Color::White).add_modifier(Modifier::BOLD);
+            // Add blank line before heading (unless it's the first content,
+            // or the text already has a blank line there)
+            let prev_blank = i > 0 && msg_lines[i - 1].trim().is_empty();
+            if (has_content_above || !lines.is_empty() || !is_content_start) && !prev_blank {
                 lines.push(Line::from(""));
             }
             let indent = if i == 0 { first_indent } else { "  " };
@@ -1164,7 +1165,9 @@ fn render_content(
 }
 
 /// Render assistant message content with collapsible tool blocks.
-/// Tool indicator lines (▶/✓/✗) are replaced with ToolBlock rendering.
+/// Tool indicator lines (▶/✓/✗) are replaced with ToolBlock rendering; the
+/// text between them goes through `render_content`, so tables, lists, quotes
+/// and code blocks render the same with or without tools.
 fn render_content_with_tools(
     content: &str,
     tool_blocks: &[ToolBlock],
@@ -1174,143 +1177,283 @@ fn render_content_with_tools(
     width: usize,
     is_content_start: bool,
 ) {
-    let msg_lines: Vec<&str> = content.lines().collect();
     let mut tool_block_idx = 0;
-    let mut is_first_content_line = is_content_start;
+    let mut is_first = is_content_start;
     let mut in_code_block = false;
+    let mut last_was_tool = false;
+    let mut run: Vec<&str> = Vec::new();
 
-    for line_text in &msg_lines {
-        let line_str = *line_text;
-
-        // Match tool indicator lines and render from ToolBlock data
-        if line_str.starts_with("  \u{25B6} ") || line_str.starts_with("  \u{2713} ") || line_str.starts_with("  \u{2717} ") {
-            if let Some(block) = tool_blocks.get(tool_block_idx) {
-                render_tool_block(block, lines, width);
-                tool_block_idx += 1;
-                is_first_content_line = false;
-                continue;
-            }
+    // A blank line separates a group of tool rows from the text around it.
+    let flush = |run: &mut Vec<&str>, is_first: &mut bool, last_was_tool: &mut bool, lines: &mut Vec<Line<'static>>| {
+        if run.is_empty() {
+            return;
         }
-
-        // Skip inline tool output lines (⎿/…) when we have structured data
-        if line_str.starts_with("    \u{257F} ") || line_str.starts_with("    \u{2026} ") {
-            if tool_block_idx > 0 && tool_blocks.get(tool_block_idx - 1).is_some() {
-                continue;
-            }
+        if *last_was_tool && !run[0].trim().is_empty() {
+            lines.push(Line::from(""));
         }
+        *last_was_tool = false;
+        let text = run.join("\n");
+        let above = !lines.is_empty();
+        let mut out: Vec<Line<'static>> = Vec::new();
+        render_content(&text, prefix, base_style, &mut out, width, *is_first, above);
+        lines.extend(out);
+        *is_first = false;
+        run.clear();
+    };
 
-        // Code block fences
+    for line_str in content.lines() {
         if line_str.starts_with("```") {
             in_code_block = !in_code_block;
-            let indent = if is_first_content_line { prefix } else { "  " };
-            is_first_content_line = false;
-            let wrapped = wrap_text(&format!("{indent}{line_str}"), width, "");
-            for wline in wrapped {
-                lines.push(Line::from(Span::styled(
-                    wline,
-                    Style::default().fg(Color::Gray),
-                )));
+        }
+        let is_indicator = !in_code_block
+            && (line_str.starts_with("  \u{25B6} ")
+                || line_str.starts_with("  \u{2713} ")
+                || line_str.starts_with("  \u{2717} "));
+        if is_indicator {
+            if let Some(block) = tool_blocks.get(tool_block_idx) {
+                flush(&mut run, &mut is_first, &mut last_was_tool, lines);
+                if !last_was_tool && lines.last().is_some_and(|l| l.width() > 0) {
+                    lines.push(Line::from(""));
+                }
+                render_tool_block(block, lines, width);
+                tool_block_idx += 1;
+                is_first = false;
+                last_was_tool = true;
+                continue;
             }
+        }
+        // Skip inline tool output lines (⎿/…) when we have structured data
+        if !in_code_block
+            && (line_str.starts_with("    \u{257F} ") || line_str.starts_with("    \u{2026} "))
+            && tool_block_idx > 0
+        {
             continue;
         }
+        run.push(line_str);
+    }
+    flush(&mut run, &mut is_first, &mut last_was_tool, lines);
+}
 
-        // Code block content
-        if in_code_block {
-            let indent = "    ";
-            let wrapped = wrap_text(&format!("{indent}{line_str}"), width, indent);
-            for wline in wrapped {
-                lines.push(Line::from(Span::styled(
-                    wline,
-                    Style::default().fg(Color::LightGreen),
-                )));
+/// Split a tool label "Read(parse.rs)" into ("Read", "parse.rs").
+fn split_tool_label(label: &str) -> (&str, &str) {
+    match label.find('(') {
+        Some(open) if label.ends_with(')') => (&label[..open], &label[open + 1..label.len() - 1]),
+        _ => (label, ""),
+    }
+}
+
+/// The exit code a bash result ends with ("(exit code: 101)").
+fn bash_exit_code(output: &str) -> Option<i32> {
+    output
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("(exit code: ")?.strip_suffix(')')?.parse().ok())
+}
+
+/// The line most worth showing from a failed tool's output: the first one
+/// mentioning an error, else the first non-empty one, skipping labels.
+fn first_error_line(output: &str) -> Option<&str> {
+    let meaningful = || {
+        output
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && *l != "STDERR:" && !l.starts_with("(exit code: "))
+    };
+    meaningful()
+        .find(|l| l.to_ascii_lowercase().contains("error"))
+        .or_else(|| meaningful().next())
+}
+
+/// Lines of a diff ("- old" / "+ new") from an edit's output, as shown under
+/// its tool row.
+fn diff_lines(output: &str) -> Vec<(char, &str)> {
+    output
+        .lines()
+        .filter_map(|l| {
+            if let Some(rest) = l.strip_prefix("+ ") {
+                Some(('+', rest))
+            } else if let Some(rest) = l.strip_prefix("- ") {
+                Some(('-', rest))
+            } else if l == "+" || l == "-" {
+                Some((l.chars().next().unwrap_or('+'), ""))
+            } else {
+                None
             }
-            continue;
-        }
+        })
+        .collect()
+}
 
-        // ATX headings
-        if let Some(heading) = parse_atx_heading(line_str) {
-            let style = match heading.level {
-                1 => base_style.fg(Color::White).add_modifier(Modifier::BOLD),
-                2 => base_style.fg(Color::LightCyan).add_modifier(Modifier::BOLD),
-                _ => base_style.fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            };
-            let indent = if is_first_content_line { prefix } else { "  " };
-            is_first_content_line = false;
-            let mut spans = vec![Span::styled(indent.to_string(), base_style)];
-            spans.extend(parse_inline_markdown(&heading.text, style));
-            for wrapped_line in wrap_line(&spans, width, indent) {
-                lines.push(Line::from(wrapped_line));
+/// How many diff lines an edit shows before "… N more".
+const EDIT_PREVIEW_LINES: usize = 4;
+
+/// Render a single tool block: one quiet row (status, tool, target, short
+/// result), then the first lines of an edit's diff, or a failed command's
+/// exit code and first error line. ctrl+e expands the full output.
+fn render_tool_block(block: &ToolBlock, lines: &mut Vec<Line<'static>>, width: usize) {
+    let (symbol, symbol_style) = match block.status {
+        ToolStatus::Running => (spinner_frame(), Style::default().fg(ACCENT)),
+        ToolStatus::Success => ("✓", Style::default().fg(OK_GREEN)),
+        ToolStatus::Error => ("✗", Style::default().fg(ERR_RED)),
+    };
+    let (name, target) = split_tool_label(&block.display_label);
+    let is_bash_error = block.status == ToolStatus::Error && block.name == "bash";
+    let meta = if is_bash_error {
+        bash_exit_code(&block.full_output)
+            .map(|code| format!("exit {code}"))
+            .unwrap_or_else(|| "failed".to_string())
+    } else if block.summary.starts_with("(exit code") {
+        // A command that printed nothing: the tick says it worked.
+        String::new()
+    } else {
+        block.summary.clone()
+    };
+
+    let mut row = vec![
+        Span::raw("  "),
+        Span::styled(format!("{symbol} "), symbol_style),
+        Span::styled(
+            name.to_string(),
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if !target.is_empty() {
+        row.push(Span::styled(format!("  {target}"), Style::default().fg(Color::White)));
+    }
+    if !meta.is_empty() {
+        row.push(Span::styled(format!("  · {meta}"), Style::default().fg(MUTED)));
+    }
+    lines.push(Line::from(fit_spans(row, width)));
+
+    let detail_indent = "      ";
+    if block.is_expanded && !block.full_output.is_empty() {
+        let output_lines: Vec<&str> = block.full_output.lines().collect();
+        let max_lines = 50;
+        for line in output_lines.iter().take(max_lines) {
+            for wline in wrap_text(&format!("    │ {line}"), width, "    │ ") {
+                lines.push(Line::from(Span::styled(wline, Style::default().fg(MUTED))));
             }
-            continue;
         }
-
-        // Horizontal rules
-        if is_horizontal_rule(line_str) {
-            is_first_content_line = false;
-            let rule: String = "\u{2500}".repeat(width.saturating_sub(4));
+        if output_lines.len() > max_lines {
             lines.push(Line::from(Span::styled(
-                format!("  {rule}"),
-                Style::default().fg(Color::Gray),
+                format!("    … {} more lines", output_lines.len() - max_lines),
+                Style::default().fg(FAINT),
             )));
-            continue;
         }
+        return;
+    }
 
-        // Regular content line — render with prefix and inline markdown
-        let indent = if is_first_content_line { prefix } else { "  " };
-        is_first_content_line = false;
-        let mut spans = vec![Span::styled(indent.to_string(), base_style)];
-        spans.extend(parse_inline_markdown(line_str, base_style));
-        for wrapped_line in wrap_line(&spans, width, indent) {
-            lines.push(Line::from(wrapped_line));
+    match block.status {
+        ToolStatus::Success if block.name == "file_edit" || block.name == "apply_patch" => {
+            let diff = diff_lines(&block.full_output);
+            let room = width.saturating_sub(detail_indent.len());
+            for (sign, text) in diff.iter().take(EDIT_PREVIEW_LINES) {
+                let style = if *sign == '+' {
+                    Style::default().fg(ADD_FG).bg(ADD_BG)
+                } else {
+                    Style::default().fg(DEL_FG).bg(DEL_BG)
+                };
+                lines.push(Line::from(fit_spans(
+                    vec![
+                        Span::raw(detail_indent),
+                        Span::styled(format!("{sign} {text}"), style),
+                    ],
+                    detail_indent.len() + room,
+                )));
+            }
+            if diff.len() > EDIT_PREVIEW_LINES {
+                let more = diff.len() - EDIT_PREVIEW_LINES;
+                let noun = if more == 1 { "line" } else { "lines" };
+                lines.push(Line::from(Span::styled(
+                    format!("{detail_indent}… {more} more {noun} · ctrl+e to see all"),
+                    Style::default().fg(MUTED),
+                )));
+            }
+        }
+        ToolStatus::Error => {
+            if is_bash_error {
+                if let Some(err) = first_error_line(&block.full_output) {
+                    lines.push(Line::from(fit_spans(
+                        vec![
+                            Span::raw(detail_indent),
+                            Span::styled(err.to_string(), Style::default().fg(ERR_RED)),
+                        ],
+                        width,
+                    )));
+                }
+            }
+            lines.push(Line::from(Span::styled(
+                format!("{detail_indent}ctrl+e for full output"),
+                Style::default().fg(MUTED),
+            )));
+        }
+        _ => {}
+    }
+}
+
+/// Give a user message a background band across the full width.
+fn user_band(msg_lines: &mut [Line<'static>], width: usize) {
+    for line in msg_lines.iter_mut() {
+        let mut used = 0;
+        for span in line.spans.iter_mut() {
+            used += unicode_display_width(&span.content);
+            span.style = span.style.bg(USER_BG);
+        }
+        if let Some(first) = line.spans.first_mut() {
+            if first.content.starts_with('›') {
+                first.style = first.style.fg(ACCENT);
+            }
+        }
+        if used < width {
+            line.spans.push(Span::styled(" ".repeat(width - used), Style::default().bg(USER_BG)));
         }
     }
 }
 
-/// Render a single tool block (collapsed or expanded).
-fn render_tool_block(block: &ToolBlock, lines: &mut Vec<Line<'static>>, width: usize) {
-    let (symbol, color) = match block.status {
-        ToolStatus::Running => ("\u{25B6}", Color::Yellow),
-        ToolStatus::Success => ("\u{2713}", Color::Green),
-        ToolStatus::Error => ("\u{2717}", Color::Red),
-    };
-
-    let expand_indicator = if block.is_expanded { "\u{25BC}" } else { "\u{25B6}" };
-
-    // Build header line: "  ✓ bash — cargo check (3 lines) ▸"
-    let header = if block.summary.is_empty() {
-        format!("  {symbol} {} {expand_indicator}", block.display_label)
-    } else {
-        format!("  {symbol} {} ({}) {expand_indicator}", block.display_label, block.summary)
-    };
-
-    let header_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
-    let wrapped = wrap_text(&header, width, "");
-    for wline in wrapped {
-        lines.push(Line::from(Span::styled(wline, header_style)));
+/// The working line above the input: spinner, elapsed time, tokens this
+/// turn, and how to stop.
+fn draw_working_line(app: &AppState, area: Rect, buf: &mut Buffer) {
+    let secs = app.turn_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+    let mut facts = format!(" · {}", crate::app::duration_label(secs));
+    let tokens = app.turn_tokens();
+    if tokens > 0 {
+        facts.push_str(&format!(" · {} tokens", crate::app::compact_count(tokens)));
     }
+    facts.push_str(" · esc to interrupt");
+    let label = if app.cancel_requested { "Stopping" } else { "Working" };
+    let spans = vec![
+        Span::styled(format!(" {} ", spinner_frame()), Style::default().fg(ACCENT)),
+        Span::styled(label, Style::default().fg(ACCENT)),
+        Span::styled(facts, Style::default().fg(MUTED)),
+    ];
+    Widget::render(
+        Paragraph::new(Line::from(fit_spans(spans, area.width as usize))),
+        area,
+        buf,
+    );
+}
 
-    // If expanded, render the full output
-    if block.is_expanded && !block.full_output.is_empty() {
-        let output_lines: Vec<&str> = block.full_output.lines().collect();
-        let max_lines = 50;
-        let shown = output_lines.len().min(max_lines);
-        for line in &output_lines[..shown] {
-            let out_line = format!("    \u{257F} {line}");
-            let wrapped = wrap_text(&out_line, width, "");
-            for wline in wrapped {
-                lines.push(Line::from(Span::styled(
-                    wline,
-                    Style::default().fg(Color::Gray),
-                )));
-            }
-        }
-        if output_lines.len() > max_lines {
-            let remaining = output_lines.len() - max_lines;
-            lines.push(Line::from(Span::styled(
-                format!("    \u{2026} ({remaining} more lines)"),
-                Style::default().fg(Color::DarkGray),
-            )));
-        }
+/// Width of the code block opening at `fence` (index of its ``` line):
+/// the longest line plus padding, at most the chat width.
+fn code_block_width(msg_lines: &[&str], fence: usize, width: usize) -> usize {
+    let longest = msg_lines[fence + 1..]
+        .iter()
+        .take_while(|l| !l.starts_with("```"))
+        .map(|l| str_display_width(l))
+        .max()
+        .unwrap_or(0);
+    (longest + 2).max(20).min(width.saturating_sub(2).max(1))
+}
+
+/// One code line on its background, padded to the block's width.
+fn push_code_line(line: &str, block_w: usize, lines: &mut Vec<Line<'_>>) {
+    let style = Style::default().fg(CODE_BLOCK_FG).bg(CODE_BLOCK_BG);
+    let inner_w = block_w.saturating_sub(1).max(1);
+    for piece in wrap_text(line, inner_w, "") {
+        let pad = inner_w.saturating_sub(str_display_width(&piece));
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(format!(" {piece}{}", " ".repeat(pad)), style),
+        ]));
     }
 }
 
@@ -1738,7 +1881,7 @@ fn render_table(
         s
     };
 
-    let gray = Style::default().fg(Color::Gray);
+    let gray = Style::default().fg(TABLE_RULE);
 
     // Top border ┌─┬─┐
     lines.push(Line::from(Span::styled(
@@ -1974,7 +2117,7 @@ fn parse_inline_markdown(text: &str, base_style: Style) -> Vec<Span<'static>> {
                 spans.push(Span::styled(
                     code_text,
                     Style::default()
-                        .fg(Color::LightGreen)
+                        .fg(CODE_FG)
                         .add_modifier(Modifier::BOLD),
                 ));
                 i = end + 1;
@@ -2101,46 +2244,45 @@ fn draw_input(app: &AppState, area: Rect, buf: &mut Buffer) {
         String::new()
     };
 
+    // Accent border when Rusty is ready for input, faint while it works.
+    let border = if app.is_streaming { FAINT } else { ACCENT };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(if is_slash {
-            Color::Magenta
-        } else {
-            Color::Green
-        }))
-        .title(Span::styled(title, Style::default().fg(Color::DarkGray)));
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(border))
+        .title(Span::styled(title, Style::default().fg(MUTED)));
 
     let inner = block.inner(area);
     block.render(area, buf);
+    if inner.width < 3 || inner.height == 0 {
+        return;
+    }
+    // "› " prompt in the first column, text beside it.
+    buf.set_string(inner.x, inner.y, "› ", Style::default().fg(ACCENT));
+    let inner = Rect {
+        x: inner.x + 2,
+        width: inner.width - 2,
+        ..inner
+    };
 
     // Render input text with a visible block cursor at cursor_pos
     let mut spans: Vec<Span<'_>> = Vec::new();
     if app.input.is_empty() {
         if let Some(suggestion) = app.input_suggestion.as_ref().filter(|s| !s.is_empty()) {
-            spans.push(Span::styled(
-                suggestion.clone(),
-                Style::default().fg(Color::DarkGray),
-            ));
+            spans.push(Span::styled(suggestion.clone(), Style::default().fg(MUTED)));
             spans.push(Span::raw("  "));
-            spans.push(Span::styled(
-                "[Tab]",
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::DIM),
-            ));
+            spans.push(Span::styled("tab to use", Style::default().fg(FAINT)));
         } else {
             spans.push(Span::styled(
-                "Type a message or / for commands...",
-                Style::default().fg(Color::Gray),
+                "Type a message, / for commands",
+                Style::default().fg(MUTED),
             ));
         }
     } else {
         let (text, style) = if is_slash {
             (
                 app.input.clone(),
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             )
         } else {
             (app.input.clone(), Style::default().fg(Color::White))
@@ -2180,7 +2322,7 @@ fn draw_input(app: &AppState, area: Rect, buf: &mut Buffer) {
 
 /// The status line under the input: folder and branch on the left; model,
 /// approval mode (with the key that changes it) and context used on the
-/// right, plus a working marker, the scroll hint and any update notice.
+/// right, plus the scroll hint and any update notice.
 fn draw_status(app: &AppState, area: Rect, buf: &mut Buffer) {
     let dim = Style::default().fg(Color::Gray);
     let sep = || Span::styled(" · ", Style::default().fg(Color::DarkGray));
@@ -2203,9 +2345,6 @@ fn draw_status(app: &AppState, area: Rect, buf: &mut Buffer) {
     let mut right: Vec<Span<'static>> = Vec::new();
     if app.is_user_scrolled {
         right.push(Span::styled("shift+↑/↓ to scroll ", Style::default().fg(Color::Yellow)));
-    }
-    if app.is_streaming {
-        right.push(Span::styled("working ", Style::default().fg(Color::Green)));
     }
     if let Some(ver) = &app.update_available {
         right.push(Span::styled(format!("update {ver} "), Style::default().fg(Color::Yellow)));
@@ -3774,8 +3913,9 @@ mod start_screen_tests {
         assert!(s.starts_with(" /work/proj · main "), "{s:?}");
         assert!(s.trim_end().ends_with("mock-coder · Ask before changes (shift+tab) · 25% context"), "{s:?}");
 
+        // While it works, the working line above the input says so instead.
         a.is_streaming = true;
-        assert!(status_text(&a, 100).contains("working mock-coder"));
+        assert!(!status_text(&a, 100).contains("working"));
     }
 
     #[test]
@@ -4001,5 +4141,220 @@ mod tests {
         assert_eq!(app.streaming_render_cache.width, WIDTH + 20);
         assert_eq!(lines2, render_whole("hello world\n", false, &[]));
         let _ = (Color::White, Style::default());
+    }
+}
+
+#[cfg(test)]
+mod conversation_tests {
+    use super::*;
+    use crate::app::ChatMessage;
+
+    fn text(lines: &[Line<'_>]) -> String {
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn block(name: &str, label: &str, status: ToolStatus, summary: &str, output: &str) -> ToolBlock {
+        ToolBlock {
+            id: 0,
+            name: name.to_string(),
+            display_label: label.to_string(),
+            status,
+            summary: summary.to_string(),
+            full_output: output.to_string(),
+            is_expanded: false,
+        }
+    }
+
+    fn screen(app: &mut AppState, w: u16, h: u16) -> String {
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        draw(app, area, &mut buf);
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn tool_row_is_one_quiet_line() {
+        let mut lines = Vec::new();
+        let b = block("file_read", "Read(parse.rs)", ToolStatus::Success, "10 lines", "x\n");
+        render_tool_block(&b, &mut lines, 80);
+        assert_eq!(text(&lines), "  ✓ Read  parse.rs  · 10 lines");
+    }
+
+    #[test]
+    fn edit_shows_the_first_diff_lines() {
+        let out = "- a\n+ b\n+ c\n+ d\n- e\n+ f\n";
+        let b = block("file_edit", "Edit(parse.rs)", ToolStatus::Success, "+4 -2 lines", out);
+        let mut lines = Vec::new();
+        render_tool_block(&b, &mut lines, 80);
+        let t = text(&lines);
+        assert!(t.starts_with("  ✓ Edit  parse.rs  · +4 -2 lines\n      - a\n      + b\n      + c\n      + d\n"), "{t}");
+        assert!(t.ends_with("\n      … 2 more lines · ctrl+e to see all"), "{t}");
+        assert!(!t.contains("+ f"), "only the first {EDIT_PREVIEW_LINES} diff lines");
+    }
+
+    #[test]
+    fn failed_command_shows_exit_code_and_first_error() {
+        let out = "   Compiling x\nSTDERR:\nerror[E0599]: no variant named `Empty`\n  --> src/parse.rs:6:31\n(exit code: 101)";
+        let b = block("bash", "Bash(cargo test --quiet)", ToolStatus::Error, "Compiling x", out);
+        let mut lines = Vec::new();
+        render_tool_block(&b, &mut lines, 100);
+        assert_eq!(
+            text(&lines),
+            "  ✗ Bash  cargo test --quiet  · exit 101\n      error[E0599]: no variant named `Empty`\n      ctrl+e for full output"
+        );
+    }
+
+    #[test]
+    fn expanded_tool_shows_full_output() {
+        let mut b = block("bash", "Bash(ls)", ToolStatus::Success, "a", "a\nb\n");
+        b.is_expanded = true;
+        let mut lines = Vec::new();
+        render_tool_block(&b, &mut lines, 80);
+        assert_eq!(text(&lines), "  ✓ Bash  ls  · a\n    │ a\n    │ b");
+    }
+
+    #[test]
+    fn code_blocks_render_without_fences_on_a_background() {
+        let mut lines = Vec::new();
+        render_content("Look:\n```rust\nlet x = 1;\n```\nDone.", "  ", Style::default(), &mut lines, 60, true, false);
+        let t = text(&lines);
+        assert!(!t.contains("```"), "{t}");
+        assert!(t.contains("\n  rust\n   let x = 1;"), "{t}");
+        let code = lines.iter().find(|l| text(std::slice::from_ref(l)).contains("let x")).unwrap();
+        assert_eq!(code.spans[1].style.bg, Some(CODE_BLOCK_BG));
+        assert!(t.ends_with("  Done."));
+    }
+
+    #[test]
+    fn answers_with_tools_render_tables_and_lists() {
+        let b = block("file_read", "Read(parse.rs)", ToolStatus::Success, "10 lines", "x");
+        let content = "  \u{2713} Read(parse.rs) \u{2014} 10 lines\nDone.\n\n- one\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let mut lines = Vec::new();
+        render_content_with_tools(content, &[b], "  ", Style::default(), &mut lines, 60, true);
+        let t = text(&lines);
+        // A blank line separates the tool row from the text after it.
+        assert!(t.starts_with("  ✓ Read  parse.rs  · 10 lines\n\n  Done."), "{t}");
+        assert!(t.contains("  • one"), "{t}");
+        assert!(t.contains("┌") && !t.contains("|---|"), "{t}");
+    }
+
+    #[test]
+    fn tool_rows_group_with_blank_lines_around_them() {
+        let a = block("file_read", "Read(a.rs)", ToolStatus::Success, "1 line", "x");
+        let b = block("file_read", "Read(b.rs)", ToolStatus::Success, "1 line", "x");
+        let content = "Looking.\n  \u{2713} Read(a.rs) \u{2014} 1 line\n  \u{2713} Read(b.rs) \u{2014} 1 line\nFound it.";
+        let mut lines = Vec::new();
+        render_content_with_tools(content, &[a, b], "  ", Style::default(), &mut lines, 60, true);
+        assert_eq!(
+            text(&lines),
+            "  Looking.\n\n  ✓ Read  a.rs  · 1 line\n  ✓ Read  b.rs  · 1 line\n\n  Found it."
+        );
+    }
+
+    #[test]
+    fn heading_after_a_blank_line_gets_no_second_blank() {
+        let mut lines = Vec::new();
+        render_content("Fixed.\n\n## What changed\nText", "  ", Style::default(), &mut lines, 60, true, false);
+        assert_eq!(text(&lines), "  Fixed.\n  \n  What changed\n  Text");
+    }
+
+    #[test]
+    fn streaming_boundary_is_never_right_after_a_blank_line() {
+        let t = "One.\n\n## H\n";
+        let end = streaming_clean_end(t, false);
+        assert!(!t[..end].ends_with("\n\n"), "{end}");
+    }
+
+    #[test]
+    fn thinking_line_sits_under_the_users_message() {
+        let mut app = AppState::default();
+        app.messages.push(ChatMessage { role: MessageRole::User, content: "Fix it".into(), tool_blocks: vec![], footer: None });
+        app.messages.push(ChatMessage { role: MessageRole::Assistant, content: "Fixed.".into(), tool_blocks: vec![], footer: None });
+        app.thinking_line_count = 1;
+        app.thinking_secs = 2;
+        let s = screen(&mut app, 60, 12);
+        let think = s.find("Thought for 2s").unwrap();
+        assert!(s.find("› Fix it").unwrap() < think && think < s.find("Fixed.").unwrap(), "{s}");
+    }
+
+    #[test]
+    fn inline_code_is_not_green() {
+        let spans = parse_inline_markdown("call `parse` now", Style::default());
+        let code = spans.iter().find(|s| s.content.contains("parse")).unwrap();
+        assert_eq!(code.style.fg, Some(CODE_FG));
+    }
+
+    #[test]
+    fn user_message_is_a_full_width_band() {
+        let mut app = AppState::default();
+        app.messages.push(ChatMessage {
+            role: MessageRole::User,
+            content: "Fix it".to_string(),
+            tool_blocks: vec![],
+            footer: None,
+        });
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        draw_chat(&mut app, area, &mut buf);
+        let row: String = (0..39).map(|x| buf[(x, 0)].symbol().to_string()).collect();
+        assert!(row.starts_with("› Fix it"), "{row:?}");
+        assert_eq!(buf[(30, 0)].bg, USER_BG, "band runs across the width");
+        assert_eq!(buf[(0, 0)].fg, ACCENT);
+    }
+
+    #[test]
+    fn chat_has_no_frame_and_answers_end_with_a_closing_line() {
+        let mut app = AppState::default();
+        app.messages.push(ChatMessage {
+            role: MessageRole::Assistant,
+            content: "Fixed.".to_string(),
+            tool_blocks: vec![],
+            footer: Some(crate::app::turn_footer(9, 3, 6500)),
+        });
+        let s = screen(&mut app, 60, 12);
+        assert!(!s.contains('┌') && !s.contains("rusty"), "{s}");
+        assert!(s.starts_with("  Fixed."), "{s}");
+        assert!(s.contains("  ✓ Done in 9s · 3 tools · 6.5k tokens"), "{s}");
+        // Input box: rounded, with the prompt and placeholder.
+        assert!(s.contains("╭") && s.contains("› Type a message, / for commands"), "{s}");
+    }
+
+    #[test]
+    fn working_line_shows_while_streaming() {
+        let mut app = AppState::default();
+        app.is_streaming = true;
+        app.streaming_text = "Looking".to_string();
+        let s = screen(&mut app, 80, 12);
+        assert!(s.contains("Working · 0s · esc to interrupt"), "{s}");
+        app.is_streaming = false;
+        let s = screen(&mut app, 80, 12);
+        assert!(!s.contains("Working"), "{s}");
+    }
+
+    #[test]
+    fn thinking_collapses_to_one_line() {
+        let mut app = AppState::default();
+        app.thinking_line_count = 4;
+        app.thinking_secs = 3;
+        app.saved_thinking = "a\nb\nc\nd".to_string();
+        let s = screen(&mut app, 60, 12);
+        assert!(s.contains("  Thought for 3s · ctrl+o to show"), "{s}");
+        app.thinking_expanded = true;
+        let s = screen(&mut app, 60, 12);
+        assert!(s.contains("ctrl+o to hide") && s.contains("    d"), "{s}");
+    }
+
+    #[test]
+    fn footer_and_duration_labels() {
+        assert_eq!(crate::app::turn_footer(9, 0, 0), "Done in 9s");
+        assert_eq!(crate::app::turn_footer(65, 1, 950), "Done in 1m 05s · 1 tool · 950 tokens");
+        assert_eq!(crate::app::duration_label(3725), "1h 02m");
     }
 }

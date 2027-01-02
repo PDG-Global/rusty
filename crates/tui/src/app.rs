@@ -1130,6 +1130,17 @@ pub struct AppState {
     /// Git branch of the working directory (short commit id when detached),
     /// shown on the start screen and in the status line.
     pub git_branch: Option<String>,
+    /// When the current turn started (set on the first frame that streams),
+    /// and the output-token total at that moment, for the working line and
+    /// the closing line.
+    pub turn_started: Option<Instant>,
+    pub turn_tokens_at_start: u32,
+    /// When thinking started and when its last text arrived, for
+    /// "Thought for Ns".
+    pub thinking_started: Option<Instant>,
+    pub thinking_last: Option<Instant>,
+    /// Seconds the last finished thinking took (at least 1).
+    pub thinking_secs: u64,
     pub streaming_text: String,
     /// Tool blocks accumulated during the current streaming turn
     pub streaming_tool_blocks: Vec<ToolBlock>,
@@ -1364,6 +1375,8 @@ pub struct ChatMessage {
     pub role: MessageRole,
     pub content: String,
     pub tool_blocks: Vec<ToolBlock>,
+    /// Closing line under a finished answer ("Done in 9s · 3 tools · …").
+    pub footer: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1423,6 +1436,11 @@ impl Default for AppState {
             pinned_todos: None,
             working_dir: None,
             git_branch: None,
+            turn_started: None,
+            turn_tokens_at_start: 0,
+            thinking_started: None,
+            thinking_last: None,
+            thinking_secs: 0,
             file_picker: None,
             sidebar: crate::sidebar::SidebarState::default(),
             last_key_time: None,
@@ -1708,6 +1726,7 @@ impl AppState {
                         role: MessageRole::System,
                         content: "__CLEAR__".to_string(),
                         tool_blocks: vec![],
+                        footer: None,
                     });
                 }
                 _ => {
@@ -1980,11 +1999,13 @@ impl AppState {
                             role: MessageRole::System,
                             content: format!("Session renamed to: {name}"),
                             tool_blocks: vec![],
+                            footer: None,
                         });
                         self.messages.push(ChatMessage {
                             role: MessageRole::System,
                             content: format!("__RENAME__{name}"),
                             tool_blocks: vec![],
+                            footer: None,
                         });
                     }
                     self.input.clear();
@@ -2562,6 +2583,7 @@ impl AppState {
                 role: MessageRole::System,
                 content: format!("Queued: {}", text),
                 tool_blocks: vec![],
+                footer: None,
             });
             self.needs_redraw = true;
         }
@@ -2586,8 +2608,29 @@ impl AppState {
             self.streaming_tool_blocks.clear();
         }
         self.is_thinking = true;
+        let now = Instant::now();
+        if self.thinking_text.is_empty() {
+            self.thinking_started = Some(now);
+        }
+        self.thinking_last = Some(now);
         self.thinking_text.push_str(text);
         self.needs_redraw = true;
+    }
+
+    /// Start the turn clock on the first frame that streams, and stop it when
+    /// streaming ends. Called once per frame before drawing.
+    pub fn track_turn(&mut self) {
+        if self.is_streaming && self.turn_started.is_none() {
+            self.turn_started = Some(Instant::now());
+            self.turn_tokens_at_start = self.status.output_tokens;
+        } else if !self.is_streaming && self.turn_started.is_some() {
+            self.turn_started = None;
+        }
+    }
+
+    /// Output tokens produced so far in the current turn.
+    pub fn turn_tokens(&self) -> u32 {
+        self.status.output_tokens.saturating_sub(self.turn_tokens_at_start)
     }
 
     /// Re-read the git branch (it can change while Rusty works).
@@ -2602,10 +2645,14 @@ impl AppState {
         if !self.streaming_text.is_empty() {
             let tool_blocks = std::mem::take(&mut self.streaming_tool_blocks);
             let finished_text = self.streaming_text.clone();
+            let footer = self.turn_started.map(|start| {
+                turn_footer(start.elapsed().as_secs(), tool_blocks.len(), self.turn_tokens())
+            });
             self.messages.push(ChatMessage {
                 role: MessageRole::Assistant,
                 content: finished_text.clone(),
                 tool_blocks,
+                footer,
             });
             // No heuristic suggestion — the LLM prediction (AgentEvent::Suggestion)
             // is the sole source. Heuristic grabbed the assistant's own last line,
@@ -2619,6 +2666,7 @@ impl AppState {
         if self.is_thinking && !self.thinking_text.is_empty() {
             self.saved_thinking = self.thinking_text.clone();
             self.thinking_line_count = self.thinking_text.lines().count();
+            self.thinking_secs = self.thinking_elapsed_secs();
         }
         self.streaming_text.clear();
         self.streaming_tool_blocks.clear();
@@ -2627,7 +2675,16 @@ impl AppState {
         self.is_streaming = false;
         self.is_thinking = false;
         self.thinking_expanded = false;
+        self.turn_started = None;
         self.needs_redraw = true;
+    }
+
+    /// Whole seconds between the first and the latest thinking text, at least 1.
+    pub fn thinking_elapsed_secs(&self) -> u64 {
+        match (self.thinking_started, self.thinking_last) {
+            (Some(a), Some(b)) => b.saturating_duration_since(a).as_secs().max(1),
+            _ => 1,
+        }
     }
 
     /// Update the pinned task panel from a rendered task list
@@ -2651,6 +2708,7 @@ impl AppState {
                 role: MessageRole::Assistant,
                 content: self.streaming_text.clone(),
                 tool_blocks,
+                footer: None,
             });
         }
         // Save any remaining thinking text so it remains accessible
@@ -2663,6 +2721,7 @@ impl AppState {
             role: MessageRole::System,
             content: format!("Error: {msg}"),
             tool_blocks: vec![],
+            footer: None,
         });
 
         // Full cleanup of streaming state (mirrors finish_streaming)
@@ -2681,6 +2740,7 @@ impl AppState {
             role: MessageRole::System,
             content: msg.to_string(),
             tool_blocks: vec![],
+            footer: None,
         });
         self.needs_redraw = true;
     }
@@ -2730,7 +2790,8 @@ impl AppState {
             block.summary = summary.clone();
             // Cap output at 10KB
             if output.len() > 10240 {
-                block.full_output = format!("{}... (truncated)", &output[..10240]);
+                let cut = output.floor_char_boundary(10240);
+                block.full_output = format!("{}... (truncated)", &output[..cut]);
             } else {
                 block.full_output = output.to_string();
             }
@@ -2982,6 +3043,42 @@ impl AppState {
             break;
         }
         ranges
+    }
+}
+
+/// The closing line under a finished answer.
+pub fn turn_footer(secs: u64, tools: usize, tokens: u32) -> String {
+    let mut parts = vec![format!("Done in {}", duration_label(secs))];
+    match tools {
+        0 => {}
+        1 => parts.push("1 tool".to_string()),
+        n => parts.push(format!("{n} tools")),
+    }
+    if tokens > 0 {
+        parts.push(format!("{} tokens", compact_count(tokens)));
+    }
+    parts.join(" · ")
+}
+
+/// "9s", "1m 05s", "1h 02m".
+pub fn duration_label(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// "950", "4.1k", "1.2M".
+pub fn compact_count(n: u32) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
     }
 }
 

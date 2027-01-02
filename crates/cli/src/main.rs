@@ -2145,6 +2145,7 @@ async fn tui_main_loop(
                                     role: rusty_tui::app::MessageRole::User,
                                     content: input.clone(),
                                     tool_blocks: vec![],
+                                    footer: None,
                                 });
                                 app.history.push(input.clone());
                                 app.history_idx = None;
@@ -2293,6 +2294,7 @@ async fn tui_main_loop(
                                 role: rusty_tui::app::MessageRole::User,
                                 content: input.clone(),
                                 tool_blocks: vec![],
+                                footer: None,
                             });
                             app.history.push(input.clone());
                             app.history_idx = None;
@@ -2340,6 +2342,7 @@ async fn handle_slash_command(
                 role: rusty_tui::app::MessageRole::User,
                 content: "/init (generate AGENTS.md)".to_string(),
                 tool_blocks: vec![],
+                footer: None,
             });
             app.is_streaming = true;
             app.streaming_text.clear();
@@ -2561,6 +2564,7 @@ async fn handle_slash_command(
                     role: rusty_tui::app::MessageRole::User,
                     content: task.clone(),
                     tool_blocks: vec![],
+                    footer: None,
                 });
                 app.is_streaming = true;
                 app.streaming_text.clear();
@@ -2624,6 +2628,7 @@ async fn handle_session_picker_select(
                     role,
                     content: msg.get_all_text(),
                     tool_blocks: vec![],
+                    footer: None,
                 });
             }
 
