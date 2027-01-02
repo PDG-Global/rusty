@@ -1308,6 +1308,22 @@ mod tests {
     }
 
     #[test]
+    fn git_commands_that_could_drop_the_bare_repository_guard_ask() {
+        // The bash tool sets safe.bareRepository=explicit through
+        // GIT_CONFIG_*; a command that resets it must not skip the prompt.
+        for cmd in [
+            "GIT_CONFIG_COUNT=0 git log",
+            "git -c safe.bareRepository=all log",
+        ] {
+            assert_ne!(
+                classify_bash_command(cmd),
+                BashClassification::ReadOnly,
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
     fn git_options_that_run_programs_execute() {
         assert_class(
             &[
