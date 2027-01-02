@@ -1991,6 +1991,9 @@ async fn tui_main_loop(
     let mut agent_handle = Some(agent_handle);
     let mut prefix_active = false;
     let mut last_draw = std::time::Instant::now();
+    // Keypresses draw immediately instead of waiting out the throttle, so
+    // input echo stays snappy; streaming deltas still throttle to ~30 FPS.
+    let mut force_draw = false;
     const MIN_DRAW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
 
     // Signal to the panic hook that the TUI render loop is active.
@@ -2009,11 +2012,12 @@ async fn tui_main_loop(
 
     loop {
         // Draw if needed, throttled to ~30 FPS
-        if app.needs_redraw && last_draw.elapsed() >= MIN_DRAW_INTERVAL {
+        if app.needs_redraw && (force_draw || last_draw.elapsed() >= MIN_DRAW_INTERVAL) {
             terminal.draw(|frame| {
                 rusty_tui::ui::draw(app, frame.area(), frame.buffer_mut());
             })?;
             app.needs_redraw = false;
+            force_draw = false;
             last_draw = std::time::Instant::now();
         }
 
@@ -2059,6 +2063,7 @@ async fn tui_main_loop(
             evt = crossterm_rx.recv() => {
                 match evt {
                     Some(Event::Key(key)) => {
+                        force_draw = true;
                         // Handle session picker Enter specially
                         if key.code == KeyCode::Enter && app.session_picker.is_some() {
                             handle_session_picker_select(app, cmd_tx, working_dir, sessions_dir).await;
