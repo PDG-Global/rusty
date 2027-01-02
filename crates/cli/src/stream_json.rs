@@ -8,6 +8,7 @@
 //! other code can write there; diagnostics go to stderr only.
 
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,10 +22,10 @@ use rusty_core::permissions::{
 };
 use rusty_core::{CancelToken, ConversationSession};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
-/// Frames flowing from the stdin reader task to the session loop.
+/// Frames flowing from the stdin reader thread to the session loop.
 type Inbound = mpsc::UnboundedReceiver<Value>;
 /// Frames flowing from the session loop (and its callbacks) to the
 /// stdout writer task.
@@ -341,6 +342,10 @@ async fn handle_control_frame(
                 if let Some(cancel) = cancel {
                     cancel.cancel();
                 }
+                // Deny any approval still waiting on the host at once
+                // (dropping the senders errors their receivers), instead
+                // of leaving it to hang until the timeout.
+                pending.lock().await.drain();
                 true
             } else {
                 eprintln!(
@@ -351,15 +356,25 @@ async fn handle_control_frame(
             }
         }
         Some("control_response") => {
-            let response = &frame["response"];
-            let request_id = response.get("request_id").and_then(Value::as_str);
+            let inner = &frame["response"];
+            let request_id = inner.get("request_id").and_then(Value::as_str);
+            // Only a `success` envelope can answer an approval. An
+            // `error` (or anything else) envelope denies: forward a
+            // payload with no `behavior` so the parse fails closed,
+            // even if it carries `behavior: "allow"`.
+            let is_success = inner.get("subtype").and_then(Value::as_str) == Some("success");
             match request_id {
                 Some(id) => {
                     let sender = pending.lock().await.remove(id);
                     match sender {
                         Some(sender) => {
-                            let _ = sender
-                                .send(response.get("response").cloned().unwrap_or(Value::Null));
+                            if is_success {
+                                let _ = sender
+                                    .send(inner.get("response").cloned().unwrap_or(Value::Null));
+                            } else {
+                                eprintln!("stream-json: non-success control_response denies the pending approval");
+                                let _ = sender.send(Value::Null);
+                            }
                         }
                         None => {
                             eprintln!("stream-json: dropping control_response for unknown request_id {id}");
@@ -375,8 +390,10 @@ async fn handle_control_frame(
 }
 
 /// Run one user turn, interleaving control frames (approvals,
-/// interrupts) with the agent run. Emits the turn's frames and returns
-/// the `result` frame's subtype/is_error/stop_reason for the caller.
+/// interrupts) with the agent run. Emits the turn's frames. Any
+/// non-control frame arriving mid-turn is held (not dropped) and
+/// returned for the session loop to replay after the `result` frame,
+/// as the protocol pins.
 #[allow(clippy::too_many_arguments)]
 async fn run_turn(
     agent: &mut Agent,
@@ -385,7 +402,7 @@ async fn run_turn(
     inbound: &mut Inbound,
     pending: &PendingApprovals,
     text: &str,
-) -> Result<(String, bool, String, Option<String>)> {
+) -> Result<Vec<Value>> {
     let before_len = agent.messages().len();
     let started = Instant::now();
     let usage: Arc<Mutex<Option<(u32, u32, u32)>>> = Arc::new(Mutex::new(None));
@@ -463,17 +480,31 @@ async fn run_turn(
         },
     ));
 
+    let mut held: Vec<Value> = Vec::new();
+    let mut inbound_closed = false;
     let outcome = loop {
         tokio::select! {
             outcome = &mut run_fut => break outcome,
-            frame = inbound.recv() => {
+            frame = inbound.recv(), if !inbound_closed => {
                 match frame {
                     Some(frame) => {
-                        handle_control_frame(&frame, out, pending, Some(&cancel)).await;
+                        match frame.get("type").and_then(Value::as_str) {
+                            Some("control_request") | Some("control_response") => {
+                                handle_control_frame(&frame, out, pending, Some(&cancel)).await;
+                            }
+                            _ => held.push(frame),
+                        }
                     }
                     None => {
-                        // Host closed stdin mid-turn: let the turn finish
-                        // and emit its result; the outer loop then exits.
+                        // Host closed stdin mid-turn: cancel the turn and
+                        // deny any pending approval at once (dropping the
+                        // senders errors their receivers), then stop
+                        // selecting on `inbound` — a closed channel would
+                        // otherwise spin. The turn's result is still
+                        // emitted, and the outer loop then exits.
+                        cancel.cancel();
+                        pending.lock().await.drain();
+                        inbound_closed = true;
                     }
                 }
             }
@@ -510,7 +541,7 @@ async fn run_turn(
                     error: None,
                 }),
             );
-            Ok(("error".to_string(), true, "interrupted".to_string(), None))
+            Ok(held)
         }
         Ok(_) => {
             emit(
@@ -526,7 +557,7 @@ async fn run_turn(
                     error: None,
                 }),
             );
-            Ok(("success".to_string(), false, "end_turn".to_string(), None))
+            Ok(held)
         }
         Err(e) => {
             let message = e.to_string();
@@ -548,11 +579,20 @@ async fn run_turn(
     }
 }
 
+/// Permission callback for after the session loop ends: denies
+/// everything. Installed at shutdown purely to drop the approval
+/// callback's clone of the frame sender, so the writer can drain and
+/// exit before the process does.
+fn deny_all_callback() -> PermissionCallback {
+    Arc::new(|_req: PermissionRequest| {
+        Box::pin(async move { PermissionDecision::Deny("stream-json session ended".to_string()) })
+    })
+}
+
 pub async fn run_stream_json(agent: &mut Agent, run: StreamJsonRun<'_>) -> Result<()> {
     // Dedicated stdout writer: the only place stdout is written.
     let (out, mut out_rx) = mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
         let mut stdout = tokio::io::stdout();
         while let Some(frame) = out_rx.recv().await {
             let line = format!("{frame}\n");
@@ -563,26 +603,35 @@ pub async fn run_stream_json(agent: &mut Agent, run: StreamJsonRun<'_>) -> Resul
     });
 
     // Dedicated stdin reader: parses lines and forwards raw frames.
+    // A plain OS thread, not a tokio task: `tokio::io::stdin` parks a
+    // blocking-pool thread in `read` until data or EOF, and runtime
+    // shutdown waits for it — so with stdin still open the process
+    // would never exit after an error-path result. A detached thread
+    // dies with the process instead.
     let (in_tx, mut inbound) = mpsc::unbounded_channel::<Value>();
-    let reader = tokio::spawn(async move {
-        let stdin = tokio::io::stdin();
-        let mut lines = BufReader::new(stdin).lines();
-        while let Some(line) = lines.next_line().await.transpose() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<Value>(&line) {
-                Ok(value) => {
-                    if in_tx.send(value).is_err() {
-                        break;
-                    }
+    std::thread::Builder::new()
+        .name("stream-json-stdin".into())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            for line in BufReader::new(stdin.lock()).lines() {
+                let line = match line {
+                    Ok(line) => line,
+                    Err(_) => break,
+                };
+                if line.trim().is_empty() {
+                    continue;
                 }
-                Err(e) => eprintln!("stream-json: dropping malformed stdin line: {e}"),
+                match serde_json::from_str::<Value>(&line) {
+                    Ok(value) => {
+                        if in_tx.send(value).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => eprintln!("stream-json: dropping malformed stdin line: {e}"),
+                }
             }
-        }
-        Ok::<(), std::io::Error>(())
-    });
+        })
+        .expect("failed to spawn stream-json stdin reader thread");
 
     let pending: PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
     agent.set_permission_callback(approval_callback(
@@ -592,6 +641,27 @@ pub async fn run_stream_json(agent: &mut Agent, run: StreamJsonRun<'_>) -> Resul
         run.approval_timeout,
     ));
 
+    let result = run_session(agent, &run, &out, &mut inbound, &pending).await;
+
+    // Flush before exiting on every path (including a turn error):
+    // drop every frame sender, then await the writer so it drains the
+    // channel — notably an error-path `result` frame — before the
+    // process ends. The deny-all swap drops the approval callback's
+    // clone; turn callbacks already dropped with their turn.
+    agent.set_permission_callback(deny_all_callback());
+    drop(out);
+    let _ = writer.await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session(
+    agent: &mut Agent,
+    run: &StreamJsonRun<'_>,
+    out: &Outbound,
+    inbound: &mut Inbound,
+    pending: &PendingApprovals,
+) -> Result<()> {
     // Handshake: the first frame must be an initialize control request.
     let first = match inbound.recv().await {
         Some(frame) => frame,
@@ -606,7 +676,7 @@ pub async fn run_stream_json(agent: &mut Agent, run: StreamJsonRun<'_>) -> Resul
     if !is_initialize || request_id.as_deref().is_none_or(|id| id.is_empty()) {
         eprintln!("stream-json: first frame must be an initialize control request");
         emit(
-            &out,
+            out,
             control_error_frame(
                 request_id.as_deref(),
                 "first frame must be an initialize control request",
@@ -615,7 +685,7 @@ pub async fn run_stream_json(agent: &mut Agent, run: StreamJsonRun<'_>) -> Resul
         return Err(anyhow!("first frame must be an initialize control request"));
     }
     emit(
-        &out,
+        out,
         control_response_frame(
             "success",
             request_id.as_deref().unwrap_or_default(),
@@ -626,23 +696,33 @@ pub async fn run_stream_json(agent: &mut Agent, run: StreamJsonRun<'_>) -> Resul
             })),
         ),
     );
-    emit(&out, system_init_frame(&run));
+    emit(out, system_init_frame(run));
 
     // Session loop: user frames drive turns; control traffic is routed
-    // to pending approvals or handled as interrupts.
-    while let Some(frame) = inbound.recv().await {
+    // to pending approvals or handled as interrupts. Frames held
+    // during a turn are replayed here, after its `result` frame.
+    let mut held: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
+    loop {
+        let frame = match held.pop_front() {
+            Some(frame) => frame,
+            None => match inbound.recv().await {
+                Some(frame) => frame,
+                None => break,
+            },
+        };
         match frame.get("type").and_then(Value::as_str) {
             Some("user") => {
                 let Some(text) = extract_user_text(&frame) else {
                     eprintln!("stream-json: ignoring user frame without text blocks");
                     continue;
                 };
-                emit(&out, system_init_frame(&run));
-                let _ = run_turn(agent, &run, &out, &mut inbound, &pending, &text).await?;
-                save_session(agent, &run).await?;
+                emit(out, system_init_frame(run));
+                let held_during_turn = run_turn(agent, run, out, inbound, pending, &text).await?;
+                held.extend(held_during_turn);
+                save_session(agent, run).await?;
             }
             Some("control_request") | Some("control_response") => {
-                handle_control_frame(&frame, &out, &pending, None).await;
+                handle_control_frame(&frame, out, pending, None).await;
             }
             _ => {
                 eprintln!(
@@ -652,9 +732,6 @@ pub async fn run_stream_json(agent: &mut Agent, run: StreamJsonRun<'_>) -> Resul
             }
         }
     }
-
-    writer.abort();
-    reader.abort();
     Ok(())
 }
 
@@ -833,5 +910,55 @@ mod tests {
         );
         assert_eq!(frame["message"]["role"], "user");
         assert_eq!(frame["message"]["content"][0]["tool_use_id"], "t1");
+    }
+
+    #[tokio::test]
+    async fn error_envelope_control_response_denies_pending_approval() {
+        let (out, _out_rx) = mpsc::unbounded_channel::<Value>();
+        let pending: PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
+        let (sender, receiver) = oneshot::channel();
+        pending.lock().await.insert("req-1".to_string(), sender);
+
+        // An error envelope carrying behavior:"allow" must not allow.
+        let frame = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "error",
+                "request_id": "req-1",
+                "response": {"behavior": "allow", "scope": "once"}
+            }
+        });
+        handle_control_frame(&frame, &out, &pending, None).await;
+
+        let forwarded = receiver.await.expect("pending approval answered");
+        assert_eq!(forwarded, Value::Null);
+        assert_eq!(
+            parse_approval_response(&Value::Null, true, &forwarded),
+            PermissionDecision::Deny("User denied".to_string())
+        );
+        assert!(pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn success_envelope_control_response_forwards_the_answer() {
+        let (out, _out_rx) = mpsc::unbounded_channel::<Value>();
+        let pending: PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
+        let (sender, receiver) = oneshot::channel();
+        pending.lock().await.insert("req-2".to_string(), sender);
+
+        let frame = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "req-2",
+                "response": {"behavior": "allow", "scope": "once"}
+            }
+        });
+        handle_control_frame(&frame, &out, &pending, None).await;
+
+        assert_eq!(
+            receiver.await.expect("pending approval answered"),
+            json!({"behavior": "allow", "scope": "once"})
+        );
     }
 }

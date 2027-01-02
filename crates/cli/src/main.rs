@@ -124,12 +124,12 @@ struct Args {
     /// Input format: `stream-json` speaks the host-driven protocol
     /// (docs/design/oar-stream-json.md). Must be paired with
     /// `--output-format stream-json`.
-    #[arg(long, value_enum, conflicts_with_all = ["prompt", "headless"])]
+    #[arg(long, value_enum, conflicts_with_all = ["prompt", "headless", "setup", "list_sessions"])]
     input_format: Option<StreamJsonFormatArg>,
 
     /// Output format: `stream-json` speaks the host-driven protocol.
     /// Must be paired with `--input-format stream-json`.
-    #[arg(long, value_enum, conflicts_with_all = ["prompt", "headless"])]
+    #[arg(long, value_enum, conflicts_with_all = ["prompt", "headless", "setup", "list_sessions"])]
     output_format: Option<StreamJsonFormatArg>,
 
     /// Seconds to wait for a host approval answer in stream-json mode
@@ -405,8 +405,8 @@ async fn main() -> Result<()> {
     info!("Log file: {}", log_path.display());
 
     // Handle --setup or auto-detect first run.
-    // Skip auto-setup in headless/prompt mode — it blocks automated callers
-    // like Raftdaemon. Explicit --setup still works in any mode.
+    // Skip auto-setup in headless/prompt mode — it blocks automated callers.
+    // Explicit --setup still works in any mode.
     let is_headless = args.prompt.is_some() || args.headless || args.input_format.is_some();
     let needs_setup = args.setup || (!is_headless && is_first_run());
     if needs_setup {
