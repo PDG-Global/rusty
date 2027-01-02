@@ -657,9 +657,14 @@ mod tests {
         }
         assert_eq!(run_filter(&prog, libc::SYS_read as u32, native, 0), "allow");
         assert_eq!(run_filter(&prog, 359, 0x4000_0003, 1), "kill");
-        // Every jump is forward: the kernel would reject the program
-        // otherwise, failing every spawn.
+        // Every jump is forward and lands in the program: the kernel would
+        // reject the program otherwise, failing every spawn. jt/jf carry
+        // values only on jump-class instructions (a RET leaves them zero),
+        // and a jump to the first instruction past the end is out of bounds.
         for (i, ins) in prog.iter().enumerate() {
+            if ins.code & libc::BPF_JMP as u16 != libc::BPF_JMP as u16 {
+                continue;
+            }
             let check = |rel: u8| {
                 let target = i + 1 + rel as usize;
                 assert!(target < prog.len(), "jump out of program at {i}");

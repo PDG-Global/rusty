@@ -339,7 +339,7 @@ fn io_uring_socket_creation_denied() {
     let probe = python_probe(
         "import ctypes\n\
          l = ctypes.CDLL(None, use_errno=True)\n\
-         r = l.syscall(425, ctypes.create_string_buffer(256), 0)\n\
+         r = l.syscall(425, 2, ctypes.create_string_buffer(256))\n\
          e = ctypes.get_errno()\n\
          print('IO_URING', r, e)",
     );
