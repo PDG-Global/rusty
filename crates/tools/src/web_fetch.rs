@@ -329,6 +329,7 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
             || v4.is_private()                            // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
             || v4.is_link_local()                         // 169.254.0.0/16
             || v4.is_unspecified()                        // 0.0.0.0
+            || v4.octets()[0] == 0                        // 0.0.0.0/8 ("this network"; local delivery)
             || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)  // 100.64.0.0/10 (CGNAT)
             || (v4.octets()[0] == 192 && v4.octets()[1] == 0 && v4.octets()[2] == 2)   // 192.0.2.0/24 (TEST-NET-1)
             || (v4.octets()[0] == 198 && v4.octets()[1] == 51 && v4.octets()[2] == 100) // 198.51.100.0/24 (TEST-NET-2)
@@ -360,6 +361,37 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
                     (segments[6] & 0xFF) as u8,
                     (segments[7] >> 8) as u8,
                     (segments[7] & 0xFF) as u8,
+                );
+                return is_blocked_ip(std::net::IpAddr::V4(v4));
+            }
+            // NAT64 well-known prefix (64:ff9b::/96, RFC 6052) and the
+            // local-use prefix (64:ff9b:1::/48, RFC 8215): the low 32 bits
+            // embed the IPv4 destination the NAT64 gateway translates to.
+            // On a DNS64 network an attacker's A record arrives in exactly
+            // this form, so the embedded address must run the IPv4 rules.
+            let nat64_wk = segments[0] == 0x0064
+                && segments[1] == 0xff9b
+                && segments[2..6] == [0, 0, 0, 0];
+            let nat64_local = segments[0] == 0x0064
+                && segments[1] == 0xff9b
+                && segments[2] == 0x0001;
+            if nat64_wk || nat64_local {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segments[6] >> 8) as u8,
+                    (segments[6] & 0xFF) as u8,
+                    (segments[7] >> 8) as u8,
+                    (segments[7] & 0xFF) as u8,
+                );
+                return is_blocked_ip(std::net::IpAddr::V4(v4));
+            }
+            // 6to4 (2002::/16, RFC 3056): bits 16-47 embed an IPv4 address
+            // a relay would tunnel to.
+            if segments[0] == 0x2002 {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segments[1] >> 8) as u8,
+                    (segments[1] & 0xFF) as u8,
+                    (segments[2] >> 8) as u8,
+                    (segments[2] & 0xFF) as u8,
                 );
                 return is_blocked_ip(std::net::IpAddr::V4(v4));
             }
@@ -523,6 +555,66 @@ mod tests {
     fn test_allowed_ipv4_compatible_ipv6_public() {
         assert!(!is_blocked_ip("::8.8.8.8".parse().unwrap()));
         assert!(!is_blocked_ip("::1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_blocked_nat64_embedded_ipv4() {
+        // NAT64 64:ff9b::/96 and local-use 64:ff9b:1::/48: the low 32 bits
+        // are the IPv4 destination the gateway translates to.
+        assert!(is_blocked_ip("64:ff9b::7f00:1".parse().unwrap()));      // 127.0.0.1
+        assert!(is_blocked_ip("64:ff9b::a00:1".parse().unwrap()));       // 10.0.0.1 hygiene-allow: SSRF regression fixture
+        assert!(is_blocked_ip("64:ff9b::a9fe:a9fe".parse().unwrap()));   // 169.254.169.254
+        assert!(is_blocked_ip("64:ff9b:1::7f00:1".parse().unwrap()));    // local-use, 127.0.0.1
+        assert!(is_blocked_ip("64:ff9b:1::a00:1".parse().unwrap()));     // local-use, 10.0.0.1 hygiene-allow: SSRF regression fixture
+    }
+
+    #[test]
+    fn test_allowed_nat64_embedded_public() {
+        // A NAT64 mapping of a public destination is a legitimate fetch on
+        // IPv6-only networks.
+        assert!(!is_blocked_ip("64:ff9b::808:808".parse().unwrap()));    // 8.8.8.8
+        assert!(!is_blocked_ip("64:ff9b:1::808:808".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_blocked_6to4_embedded_ipv4() {
+        // 6to4 2002::/16: bits 16-47 are the IPv4 address.
+        assert!(is_blocked_ip("2002:7f00:1::".parse().unwrap()));        // 127.0.0.1
+        assert!(is_blocked_ip("2002:a9fe:a9fe::".parse().unwrap()));     // 169.254.169.254
+        assert!(is_blocked_ip("2002:a00:1::".parse().unwrap()));         // 10.0.0.1 hygiene-allow: SSRF regression fixture
+    }
+
+    #[test]
+    fn test_allowed_6to4_embedded_public() {
+        assert!(!is_blocked_ip("2002:808:808::".parse().unwrap()));      // 8.8.8.8
+    }
+
+    #[test]
+    fn test_blocked_ipv4_this_network() {
+        // 0.0.0.0/8 is local delivery, not just the single unspecified addr.
+        assert!(is_blocked_ip("0.0.0.0".parse().unwrap()));
+        assert!(is_blocked_ip("0.1.2.3".parse().unwrap()));
+        assert!(is_blocked_ip("0.255.255.255".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_blocked_embedded_ipv4_via_url() {
+        // Literal-URL forms of the embedded classes must be rejected by the
+        // full validation path.
+        let cases = vec![
+            "http://[64:ff9b::7f00:1]/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[64:ff9b:1::a00:1]/",
+            "http://[2002:7f00:1::]/",
+            "http://0.1.2.3/",
+        ];
+        for c in cases {
+            let url = reqwest::Url::parse(c).unwrap();
+            assert!(
+                validate_scheme_and_host(&url).is_err(),
+                "Expected '{c}' to be blocked"
+            );
+        }
     }
 
     #[test]
