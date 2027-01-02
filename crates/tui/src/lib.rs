@@ -49,6 +49,7 @@ pub async fn run(
     app.working_dir = std::env::current_dir()
         .ok()
         .and_then(|p| p.to_str().map(String::from));
+    app.refresh_git_branch();
 
     // Start with a dummy channel that's already closed
     let (_dummy_tx, mut agent_rx) = mpsc::unbounded_channel::<AgentEvent>();

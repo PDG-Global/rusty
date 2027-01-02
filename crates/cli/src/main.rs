@@ -1777,6 +1777,7 @@ async fn run_tui(
 
     let mut tui_app = rusty_tui::app::AppState::default();
     tui_app.working_dir = Some(working_dir.display().to_string());
+    tui_app.refresh_git_branch();
     tui_app.status.model = model.to_string();
     tui_app.status.context_window = config.effective_context_window();
     tui_app.status.thinking_level = config.thinking_level;
