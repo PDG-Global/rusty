@@ -412,12 +412,26 @@ fn extract_redirect_targets(segment: &str) -> Vec<String> {
     targets
 }
 
+/// Maximum symlink hops followed while resolving a candidate before giving up
+/// (the kernel's own limit before ELOOP).
+const MAX_SYMLINK_HOPS: u32 = 40;
+
 /// Containment check for a resolved candidate path. Symlinks are resolved
 /// before `..` is collapsed: existing paths are canonicalized exactly as the
-/// kernel would; for not-yet-existing paths the nearest existing ancestor is
-/// canonicalized and the remaining components are applied lexically (they
-/// cannot be symlinks). Unresolvable candidates fail closed.
+/// kernel would; a final component that is a dangling symlink is resolved to
+/// its target (the kernel resolves the link when the file is opened, and may
+/// create or read the target); for not-yet-existing paths the nearest existing
+/// ancestor is canonicalized and the remaining components are applied
+/// lexically (they cannot be symlinks). Unresolvable candidates fail closed.
 fn check_containment(candidate: &Path, canon_working: &Path) -> Result<(), RustyError> {
+    check_containment_hops(candidate, canon_working, 0)
+}
+
+fn check_containment_hops(
+    candidate: &Path,
+    canon_working: &Path,
+    hops: u32,
+) -> Result<(), RustyError> {
     if is_allowed_path(candidate) {
         return Ok(());
     }
@@ -426,6 +440,36 @@ fn check_containment(candidate: &Path, canon_working: &Path) -> Result<(), Rusty
             return Ok(());
         }
         return Err(outside_error(&candidate.display().to_string(), canon_working));
+    }
+    // The candidate does not fully exist. If its final entry is a dangling
+    // symlink, the kernel still resolves the link when the file is opened (a
+    // write creates the target outside the workspace): follow the link and
+    // judge the target, one hop at a time. A link chain that does not
+    // terminate fails closed.
+    if let Ok(meta) = candidate.symlink_metadata() {
+        if meta.file_type().is_symlink() {
+            if hops >= MAX_SYMLINK_HOPS {
+                return Err(RustyError::Tool(format!(
+                    "Access denied: '{}' is a symlink chain that cannot be resolved",
+                    candidate.display()
+                )));
+            }
+            let target = candidate.read_link().map_err(|e| {
+                RustyError::Tool(format!(
+                    "Access denied: symlink '{}' cannot be resolved: {e}",
+                    candidate.display()
+                ))
+            })?;
+            let joined = if target.is_absolute() {
+                target
+            } else {
+                match candidate.parent() {
+                    Some(parent) => parent.join(&target),
+                    None => target,
+                }
+            };
+            return check_containment_hops(&joined, canon_working, hops + 1);
+        }
     }
     // Not fully existing: resolve the nearest existing ancestor, then apply
     // the remaining components lexically (they cannot be symlinks — they do
@@ -456,6 +500,25 @@ fn check_containment(candidate: &Path, canon_working: &Path) -> Result<(), Rusty
         candidate.display(),
         canon_working.display()
     )))
+}
+
+/// A bare name (no `/`) resolves against the directory the command runs in —
+/// and it can still lead outside the workspace: if the name exists there and
+/// is a symlink, its target must also stay inside. Dangling links are resolved
+/// through `read_link`; a link that cannot be resolved fails closed. Regular
+/// entries and names that do not exist cannot point outside, so they pass.
+fn check_bare_name(name: &str, dir: &Path, canon_working: &Path) -> Result<(), RustyError> {
+    if name.is_empty() || name == "." || name.contains('/') {
+        return Ok(());
+    }
+    let candidate = dir.join(name);
+    let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+        return Ok(());
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    check_containment(&candidate, canon_working)
 }
 
 fn outside_error(path: &str, canon_working: &Path) -> RustyError {
@@ -588,6 +651,10 @@ fn check_bash_paths(command: &str, working_dir: &Path) -> Result<(), RustyError>
             if consumed_word == Some(widx) {
                 continue; // already checked as a directory-change target
             }
+            // Bare names resolve against the directory the command runs in —
+            // except the command word itself, which is found through PATH, not
+            // in the tracked directory.
+            let check_names = widx != 0;
             let value: Option<String> = if let Some(rest) = word.strip_prefix("--") {
                 // `--opt=value`: the value may be a path.
                 rest.split_once('=')
@@ -629,6 +696,11 @@ fn check_bash_paths(command: &str, working_dir: &Path) -> Result<(), RustyError>
                             word
                         )));
                     }
+                    // A bare name can still be a symlink leading outside the
+                    // workspace (e.g. shipped in a cloned repository).
+                    if check_names && !has_shell_syntax(&unescaped) {
+                        check_bare_name(&unescaped, &seg_cwd, &canon_working)?;
+                    }
                 }
                 continue;
             };
@@ -640,6 +712,11 @@ fn check_bash_paths(command: &str, working_dir: &Path) -> Result<(), RustyError>
                 )));
             }
             if !is_path_like(&value) {
+                // Option values are bare names too: a symlink found under the
+                // checked name is followed to its target.
+                if check_names {
+                    check_bare_name(&value, &seg_cwd, &canon_working)?;
+                }
                 continue;
             }
             let resolved = resolve_path_token(&value, &seg_cwd);
@@ -1327,5 +1404,78 @@ mod tests {
         assert!(check_bash_paths("grep -r foo src/ && ls", &ws).is_ok());
         assert!(check_bash_paths("cat empty.txt", &ws).is_ok());
         assert!(check_bash_paths("cd sub && ls > out.txt", &ws).is_ok());
+    }
+
+    // ---- round-3 review cases (inverted; each was a demonstrated escape) ----
+    // Bare names resolve against the command's directory: a symlink found
+    // there is followed to its target before the command is allowed to run.
+    #[cfg(unix)]
+    #[test]
+    fn r3_bare_symlink_read() {
+        let (b, ws) = atk_setup("r3read");
+        std::os::unix::fs::symlink(b.join("secret.txt"), ws.join("s")).unwrap();
+        let r = check_bash_paths("cat s", &ws);
+        assert!(r.is_err(), "bare symlink name must be resolved and blocked: {r:?}");
+        // same through quotes
+        assert!(check_bash_paths("cat 's'", &ws).is_err());
+        assert!(check_bash_paths("cat \"s\"", &ws).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn r3_bare_symlink_dir() {
+        let (b, ws) = atk_setup("r3dir");
+        std::os::unix::fs::symlink(&b, ws.join("l")).unwrap();
+        let r = check_bash_paths("grep -r TOPSECRET l", &ws);
+        assert!(r.is_err(), "bare symlinked directory must be blocked: {r:?}");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn r3_bare_symlink_option_value() {
+        let (b, ws) = atk_setup("r3opt");
+        std::os::unix::fs::symlink(b.join("pwned.txt"), ws.join("d")).unwrap();
+        let r = check_bash_paths("git diff --no-index --output=d empty.txt empty.txt", &ws);
+        assert!(r.is_err(), "symlinked option value must be blocked: {r:?}");
+        assert!(check_bash_paths("tar --file=d -c empty.txt", &ws).is_err());
+        assert!(check_bash_paths("sort -o d empty.txt", &ws).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn r3_dangling_symlink_target() {
+        let (b, ws) = atk_setup("r3dangle");
+        std::os::unix::fs::symlink(b.join("soon.txt"), ws.join("d")).unwrap();
+        // read form: the link resolves to a not-yet-existing outside file
+        assert!(check_bash_paths("cat d", &ws).is_err());
+        // write form: the redirect creates the target outside the workspace
+        let r = check_bash_paths("echo PWNED > d", &ws);
+        assert!(r.is_err(), "dangling symlink write target must be blocked: {r:?}");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn r3_symlink_chain_and_loop_fail_closed() {
+        let (b, ws) = atk_setup("r3chain");
+        std::os::unix::fs::symlink("t", ws.join("s")).unwrap();
+        std::os::unix::fs::symlink(b.join("secret.txt"), ws.join("t")).unwrap();
+        assert!(
+            check_bash_paths("cat s", &ws).is_err(),
+            "a symlink chain must resolve to the outside target"
+        );
+        std::os::unix::fs::symlink("l2", ws.join("l1")).unwrap();
+        std::os::unix::fs::symlink("l1", ws.join("l2")).unwrap();
+        assert!(
+            check_bash_paths("cat l1", &ws).is_err(),
+            "an unresolvable symlink must fail closed"
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn r3_symlink_inside_stays_allowed() {
+        let (_b, ws) = atk_setup("r3inside");
+        std::fs::write(ws.join("real.txt"), "ok\n").unwrap();
+        std::os::unix::fs::symlink("real.txt", ws.join("s")).unwrap();
+        assert!(
+            check_bash_paths("cat s", &ws).is_ok(),
+            "an in-workspace symlink must stay allowed"
+        );
+        assert!(check_bash_paths("sort -o s empty.txt", &ws).is_ok());
     }
 }
