@@ -468,13 +468,29 @@ mod tests {
     #[test]
     fn socket_filter_family_allowlist_when_network_allowed() {
         let prog = build_socket_filter(NetworkPolicy::Allowed);
+        // The tail is the family allowlist block after the generic ALLOW:
+        // allow, load args[0], accept AF_INET and AF_INET6, deny. Asserting
+        // the structure is the meaningful check — raw k-value scans collide
+        // with BPF offsets and unrelated constants (args[0] lives at byte
+        // offset 16, which is also AF_NETLINK's number).
+        let tail = &prog[prog.len() - 5..];
+        let bpf_ld = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
+        let bpf_jeq = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+        assert_eq!(tail[0].k, SECCOMP_RET_ALLOW);
+        assert_eq!(tail[1].code, bpf_ld);
+        assert_eq!(tail[1].k, 16, "must load seccomp_data.args[0]");
+        assert_eq!(tail[2].code, bpf_jeq);
+        assert_eq!(tail[2].k, libc::AF_INET as u32);
+        assert_eq!(tail[3].code, bpf_jeq);
+        assert_eq!(tail[3].k, libc::AF_INET6 as u32);
+        assert_eq!(tail[4].k, SECCOMP_RET_ERRNO_EPERM);
+        // The tail is exactly these five instructions: any additional
+        // family compare would appear here and fail the exact match above,
+        // so AF_UNIX, NETLINK, VSOCK, PACKET, ALG, RDS and SMC can never
+        // reach ALLOW.
+        // io_uring and socketpair are denied in both policies: their
+        // syscall numbers appear as compares.
         let ks: Vec<u32> = prog.iter().map(|i| i.k).collect();
-        // Only AF_INET / AF_INET6 are accepted families.
-        assert!(ks.contains(&(libc::AF_INET as u32)));
-        assert!(ks.contains(&(libc::AF_INET6 as u32)));
-        assert!(!ks.contains(&(libc::AF_UNIX as u32)));
-        assert!(!ks.contains(&(libc::AF_NETLINK as u32)));
-        // io_uring and socketpair are denied in both policies.
         assert!(ks.contains(&(libc::SYS_socketpair as u32)));
         assert!(ks.contains(&(libc::SYS_io_uring_setup as u32)));
     }
