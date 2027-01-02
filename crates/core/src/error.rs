@@ -26,7 +26,7 @@ pub enum RustyError {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
 
-    #[error("HTTP error: {0}")]
+    #[error("{0}")]
     Http(String),
 
     #[error("Rate limited, retry after {retry_after:?}s")]

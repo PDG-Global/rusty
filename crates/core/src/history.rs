@@ -72,6 +72,10 @@ fn sanitize_messages(messages: &mut Vec<Message>) {
 /// Sessions older than this are cleaned up automatically.
 const SESSION_TTL_DAYS: i64 = 30;
 
+/// How the summary message Rusty adds after compacting a conversation starts.
+pub const COMPACTION_SUMMARY_PREFIX: &str =
+    "This session is being continued from a previous conversation";
+
 /// Maximum number of sessions retained per project. Oldest are evicted on save.
 const MAX_SESSIONS_PER_PROJECT: usize = 50;
 
@@ -91,6 +95,39 @@ pub struct ConversationSession {
 }
 
 impl ConversationSession {
+    /// A one-line title for session lists: the session's name if it has one,
+    /// else the first line of the first prompt the user typed. Messages Rusty
+    /// adds itself (tool results, the summary after compaction) are skipped.
+    /// Made safe to show and cut to `max_chars`.
+    pub fn title(&self, max_chars: usize) -> String {
+        let named = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        let text = named.map(str::to_string).or_else(|| {
+            self.messages
+                .iter()
+                .filter(|m| m.role == crate::Role::User)
+                .filter_map(|m| m.get_text())
+                .map(str::trim)
+                .find(|t| !t.is_empty() && !t.starts_with(COMPACTION_SUMMARY_PREFIX))
+                .map(|t| t.lines().next().unwrap_or("").trim().to_string())
+        });
+        let text = crate::escape::visible_text(&text.unwrap_or_default());
+        if text.chars().count() > max_chars {
+            let cut: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+            format!("{}…", cut.trim_end())
+        } else {
+            text
+        }
+    }
+
+    /// When the session was last saved, in a few words.
+    pub fn updated_ago(&self) -> String {
+        ago_words(self.updated_at, chrono::Utc::now())
+    }
+
     pub fn new(model: String, working_dir: String) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -211,8 +248,68 @@ impl ConversationSession {
     }
 }
 
+/// How long before `now` `then` was: "just now", "5 min ago", "3 h ago",
+/// "yesterday", "4 days ago", then the local date.
+pub fn ago_words(
+    then: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let secs = (now - then).num_seconds();
+    match secs {
+        s if s < 60 => "just now".to_string(),
+        s if s < 3600 => format!("{} min ago", s / 60),
+        s if s < 86_400 => format!("{} h ago", s / 3600),
+        s if s < 2 * 86_400 => "yesterday".to_string(),
+        s if s < 7 * 86_400 => format!("{} days ago", s / 86_400),
+        _ => then
+            .with_timezone(&chrono::Local)
+            .format("%-d %b %Y")
+            .to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ago_words_reads_like_speech() {
+        use super::ago_words;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-06-15T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let before = |secs: i64| ago_words(now - chrono::Duration::seconds(secs), now);
+        assert_eq!(before(-5), "just now");
+        assert_eq!(before(59), "just now");
+        assert_eq!(before(60), "1 min ago");
+        assert_eq!(before(59 * 60), "59 min ago");
+        assert_eq!(before(3 * 3600), "3 h ago");
+        assert_eq!(before(30 * 3600), "yesterday");
+        assert_eq!(before(4 * 86_400), "4 days ago");
+        assert!(before(40 * 86_400).ends_with("2026"));
+    }
+
+    #[test]
+    fn title_is_the_name_or_the_first_typed_prompt() {
+        let mut s = ConversationSession::new("m".into(), String::new());
+        assert_eq!(s.title(60), "");
+        s.messages.push(Message::user(format!(
+            "{COMPACTION_SUMMARY_PREFIX} that was compacted"
+        )));
+        s.messages
+            .push(Message::user("  Fix the login bug\nand add a test"));
+        s.messages.push(Message::assistant("Sure"));
+        s.messages.push(Message::user(
+            "Your last response was empty. Continue working on the request",
+        ));
+        assert_eq!(s.title(60), "Fix the login bug");
+        assert_eq!(s.title(8), "Fix the…");
+        s.messages.insert(1, Message::user("bad \u{1b}[2J title"));
+        assert!(!s.title(60).contains('\u{1b}'));
+        s.name = Some("Login work".into());
+        assert_eq!(s.title(60), "Login work");
+        s.name = Some("   ".into());
+        assert!(s.title(60).starts_with("bad"));
+    }
+
     use super::*;
 
     // ── ConversationSession::new ─────────────────────────────────────

@@ -244,15 +244,15 @@ pub fn draw(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         draw_sidebar(app, h_chunks[1], buf);
     }
 
-    // Dynamically size the input area based on content length.
-    // 2 border rows + ceil(text_width / inner_width) content rows, clamped to [3..8].
+    // The input grows with the draft: its rows plus the border, up to 8.
     let inner_width = main_area.width.saturating_sub(4).max(1) as usize; // borders + "› "
-    let text_len = if app.input.is_empty() {
-        28 // placeholder "Type a message or / for commands..."
+    let content_rows = if app.input.is_empty() {
+        1
     } else {
-        app.input.len()
+        input_layout(&app.input, app.cursor_pos, inner_width, Style::default())
+            .0
+            .len()
     };
-    let content_rows = text_len.div_ceil(inner_width).max(1);
     let input_height = (content_rows as u16 + 2).clamp(3, 8);
 
     // Dynamically size the todo panel based on content
@@ -338,15 +338,13 @@ pub fn draw(app: &mut AppState, area: Rect, buf: &mut Buffer) {
     // Overlay session picker if active
     if app.session_picker.is_some() {
         dim_screen(area, buf);
-        let picker_area = centered_rect(80, 16, area);
-        draw_session_picker(app, picker_area, buf);
+        draw_session_picker(app, area, buf);
     }
 
     // Overlay file picker if active
     if app.file_picker.is_some() {
         dim_screen(area, buf);
-        let picker_area = centered_rect(60, 20, area);
-        draw_file_picker(app, picker_area, buf);
+        draw_file_picker(app, area, buf);
     }
 
     // Overlay settings if active
@@ -840,7 +838,9 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
                     .add_modifier(Modifier::BOLD),
             ),
             MessageRole::Assistant => ("  ", Style::default().fg(Color::White)),
-            MessageRole::System => ("! ", Style::default().fg(Color::LightYellow)),
+            // Rusty's own notes are quiet; errors stand out.
+            MessageRole::System => ("· ", Style::default().fg(MUTED)),
+            MessageRole::Error => ("✗ ", Style::default().fg(Color::LightRed)),
         };
         let mut msg_lines: Vec<Line> = Vec::new();
         let has_content_above = !lines.is_empty();
@@ -2253,22 +2253,13 @@ fn draw_todos(app: &AppState, area: Rect, buf: &mut Buffer) {
 
 fn draw_input(app: &AppState, area: Rect, buf: &mut Buffer) {
     let is_slash = app.input.starts_with('/');
-    let line_count = app.input.lines().count().max(1);
-    let max_lines = (area.height.saturating_sub(2)) as usize;
-
-    let title = if line_count > 1 {
-        format!(" [{line_count}/{max_lines}] ")
-    } else {
-        String::new()
-    };
 
     // Accent border when Rusty is ready for input, faint while it works.
     let border = if app.is_streaming { FAINT } else { ACCENT };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(border))
-        .title(Span::styled(title, Style::default().fg(MUTED)));
+        .border_style(Style::default().fg(border));
 
     let inner = block.inner(area);
     block.render(area, buf);
@@ -2283,9 +2274,8 @@ fn draw_input(app: &AppState, area: Rect, buf: &mut Buffer) {
         ..inner
     };
 
-    // Render input text with a visible block cursor at cursor_pos
-    let mut spans: Vec<Span<'_>> = Vec::new();
     if app.input.is_empty() {
+        let mut spans: Vec<Span<'_>> = Vec::new();
         if let Some(suggestion) = app.input_suggestion.as_ref().filter(|s| !s.is_empty()) {
             spans.push(Span::styled(suggestion.clone(), Style::default().fg(MUTED)));
             spans.push(Span::raw("  "));
@@ -2296,46 +2286,103 @@ fn draw_input(app: &AppState, area: Rect, buf: &mut Buffer) {
                 Style::default().fg(MUTED),
             ));
         }
+        buf.set_line(inner.x, inner.y, &Line::from(spans), inner.width);
+        return;
+    }
+    let style = if is_slash {
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
     } else {
-        let (text, style) = if is_slash {
-            (
-                app.input.clone(),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            )
-        } else {
-            (app.input.clone(), Style::default().fg(Color::White))
-        };
-        let cursor_pos = app.cursor_pos.min(text.len());
-        // Text before cursor
-        if cursor_pos > 0 {
-            spans.push(Span::styled(text[..cursor_pos].to_string(), style));
+        Style::default().fg(Color::White)
+    };
+    let (rows, cursor_row) = input_layout(&app.input, app.cursor_pos, inner.width as usize, style);
+    // Keep the cursor's row in view.
+    let visible = inner.height as usize;
+    let first = (cursor_row + 1).saturating_sub(visible);
+    for (k, row) in rows.iter().skip(first).take(visible).enumerate() {
+        buf.set_line(inner.x, inner.y + k as u16, row, inner.width);
+    }
+}
+
+/// The draft laid out in rows of `width` columns: split at its newlines,
+/// then wrapped at spaces (or mid-word when a word is wider than the row),
+/// with a block cursor at byte `cursor`. Returns the rows and the row the
+/// cursor is on.
+fn input_layout(
+    text: &str,
+    cursor: usize,
+    width: usize,
+    style: Style,
+) -> (Vec<Line<'static>>, usize) {
+    let width = width.max(1);
+    let cursor = cursor.min(text.len());
+    let shown = |c: char| match c {
+        '\t' => ' ',
+        c if char_cols(c) == 0 => '·',
+        c => c,
+    };
+    let cols = |c: char| char_cols(shown(c)).max(1);
+
+    // Where each row starts and ends, in bytes; a newline ends its row and
+    // belongs to neither.
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    let mut col = 0;
+    let mut after_space: Option<usize> = None;
+    for (i, ch) in text.char_indices() {
+        if ch == '\n' {
+            ranges.push((start, i));
+            start = i + 1;
+            col = 0;
+            after_space = None;
+            continue;
         }
-        // Cursor character (block cursor via reverse video)
-        let cursor_style = style.add_modifier(Modifier::REVERSED);
-        if cursor_pos < text.len() {
-            let ch = text[cursor_pos..].chars().next().unwrap();
-            spans.push(Span::styled(ch.to_string(), cursor_style));
-            // Text after cursor
-            let after = cursor_pos + ch.len_utf8();
-            if after < text.len() {
-                spans.push(Span::styled(text[after..].to_string(), style));
-            }
-        } else {
-            // Cursor at end — render a space with reverse to show block cursor
-            spans.push(Span::styled(" ", cursor_style));
+        let w = cols(ch);
+        if col + w > width {
+            let cut = after_space.filter(|&p| p > start && p <= i).unwrap_or(i);
+            ranges.push((start, cut));
+            start = cut;
+            col = text[cut..i].chars().map(cols).sum();
+            after_space = None;
+        }
+        col += w;
+        if ch == ' ' {
+            after_space = Some(i + 1);
         }
     }
+    ranges.push((start, text.len()));
+    // The cursor after the last character needs a cell of its own.
+    if cursor == text.len() && col + 1 > width && !text.ends_with('\n') {
+        ranges.push((text.len(), text.len()));
+    }
 
-    // Calculate which row the cursor is on to scroll to it
-    let width = inner.width.max(1) as usize;
-    let cursor_row = app.cursor_pos / width;
-    let visible_rows = inner.height as usize;
-    let scroll = (cursor_row + 1).saturating_sub(visible_rows);
-
-    let paragraph = Paragraph::new(Line::from(spans))
-        .wrap(Wrap { trim: false })
-        .scroll((scroll as u16, 0));
-    Widget::render(&paragraph, inner, buf);
+    let cursor_style = style.add_modifier(Modifier::REVERSED);
+    let last = ranges.len() - 1;
+    let mut cursor_row = last;
+    let mut rows = Vec::with_capacity(ranges.len());
+    for (r, &(from, to)) in ranges.iter().enumerate() {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut run = String::new();
+        for (i, ch) in text[from..to].char_indices() {
+            if from + i == cursor {
+                spans.push(Span::styled(std::mem::take(&mut run), style));
+                spans.push(Span::styled(shown(ch).to_string(), cursor_style));
+                cursor_row = r;
+            } else {
+                run.push(shown(ch));
+            }
+        }
+        spans.push(Span::styled(run, style));
+        // On a newline, or at the very end, the cursor sits after the text.
+        let ends_here =
+            cursor == to && (text[to..].starts_with('\n') || (to == text.len() && r == last));
+        if ends_here && !(cursor == text.len() && r < last) {
+            spans.push(Span::styled(" ", cursor_style));
+            cursor_row = r;
+        }
+        spans.retain(|s| !s.content.is_empty());
+        rows.push(Line::from(spans));
+    }
+    (rows, cursor_row)
 }
 
 /// The status line under the input: folder and branch on the left; model,
@@ -2853,300 +2900,196 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
     Rect::new(area.x + x, area.y + y, popup_width, popup_height)
 }
 
-fn draw_session_picker(app: &AppState, area: Rect, buf: &mut Buffer) {
-    let picker = match &app.session_picker {
-        Some(p) => p,
-        None => return,
+/// The first list row to show so `focus` stays in view, moving the window
+/// from `start` only as far as it must.
+fn window_start(start: usize, focus: usize, rows: usize, total: usize) -> usize {
+    if total <= rows || rows == 0 {
+        return 0;
+    }
+    start
+        .min(focus)
+        .max((focus + 1).saturating_sub(rows))
+        .min(total - rows)
+}
+
+/// `text` cut or padded to exactly `cols` columns.
+fn fit_to_cols(text: &str, cols: usize) -> String {
+    let shown = if str_cols(text) > cols {
+        format!("{}…", truncate_to_width(text, cols.saturating_sub(1)))
+    } else {
+        text.to_string()
     };
+    let pad = cols.saturating_sub(str_cols(&shown));
+    format!("{shown}{}", " ".repeat(pad))
+}
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(" Resume Session ");
+/// A file size in a few characters: "512 B", "4.2 KB", "1.3 MB".
+fn size_words(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b < KB {
+        format!("{bytes} B")
+    } else if b < KB * KB {
+        format!("{:.1} KB", b / KB)
+    } else if b < KB * KB * KB {
+        format!("{:.1} MB", b / (KB * KB))
+    } else {
+        format!("{:.1} GB", b / (KB * KB * KB))
+    }
+}
 
-    let inner = block.inner(area);
-    block.render(area, buf);
+/// Most rows a picker list takes, so it stays a popup on a tall screen.
+const PICKER_ROWS: usize = 12;
 
+fn draw_session_picker(app: &AppState, area: Rect, buf: &mut Buffer) {
+    let Some(picker) = &app.session_picker else {
+        return;
+    };
+    let width = panel_width(area, 96);
+    let dim = Style::default().fg(MUTED);
+    let sel = selected_row_style();
     if picker.sessions.is_empty() {
-        let lines = vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "  No saved sessions found.",
-                Style::default().fg(Color::Gray),
-            )),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled(
-                    "[Esc]",
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" Close"),
-            ]),
-        ];
-        let paragraph = Paragraph::new(lines);
-        Widget::render(&paragraph, inner, buf);
+        let body = vec![Line::from(Span::styled("No saved sessions yet.", dim))];
+        draw_panel(area, buf, "Resume a session", width, body, "esc close");
         return;
     }
 
-    let visible_rows = inner.height.saturating_sub(3) as usize; // room for header + footer
-    let mut lines: Vec<Line> = Vec::new();
-
-    // Header
-    lines.push(Line::from(vec![
-        Span::styled(
-            "  ID        ",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "Messages  ",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "Model           ",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "Updated          ",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "Preview",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]));
-
-    let end = (picker.scroll_offset + visible_rows).min(picker.sessions.len());
-    for (i, session) in picker.sessions[picker.scroll_offset..end]
+    // Title, then when and which model in columns of their own.
+    let cols = width.saturating_sub(4) as usize;
+    let when_w = picker
+        .sessions
         .iter()
-        .enumerate()
-    {
-        let actual_idx = picker.scroll_offset + i;
-        let is_selected = actual_idx == picker.selected;
+        .map(|s| str_cols(&s.updated))
+        .max()
+        .unwrap_or(0);
+    let model_w = picker
+        .sessions
+        .iter()
+        .map(|s| str_cols(&visible_text(&s.model)))
+        .max()
+        .unwrap_or(0)
+        .min(24);
+    let title_w = cols.saturating_sub(2 + 3 + when_w + 3 + model_w).max(12);
 
-        let style = if is_selected {
-            Style::default().fg(Color::Black).bg(Color::Cyan)
+    let rows = panel_body_rows(area)
+        .saturating_sub(2)
+        .clamp(3, PICKER_ROWS);
+    let total = picker.sessions.len();
+    let first = window_start(picker.scroll_offset, picker.selected, rows, total);
+    let mut body = Vec::new();
+    for (i, session) in picker.sessions.iter().enumerate().skip(first).take(rows) {
+        let is_sel = i == picker.selected;
+        let base = if is_sel { sel } else { Style::default() };
+        let (title, title_style) = if session.preview.is_empty() {
+            ("No messages yet", if is_sel { base } else { dim })
         } else {
-            Style::default().fg(Color::White)
+            (session.preview.as_str(), base.fg(Color::White))
         };
-
-        let id_display = if session.id.len() >= 8 {
-            &session.id[..8]
-        } else {
-            &session.id
-        };
-
-        let model_display = if session.model.len() > 14 {
-            let safe = session.model.floor_char_boundary(14);
-            format!("{}...", &session.model[..safe])
-        } else {
-            format!("{:14}", session.model)
-        };
-
-        let preview_display = if session.preview.len() > 30 {
-            let safe = session.preview.floor_char_boundary(30);
-            format!("{}...", &session.preview[..safe])
-        } else {
-            session.preview.clone()
-        };
-
-        let cursor = if is_selected { "> " } else { "  " };
-
-        lines.push(Line::from(vec![
-            Span::styled(format!("{cursor}{id_display:<8}  ",), style),
-            Span::styled(format!("{:<8}  ", session.message_count), style),
-            Span::styled(format!("{model_display}  ",), style),
-            Span::styled(format!("{:<16}  ", session.updated_at), style),
-            Span::styled(preview_display, style),
-        ]));
-    }
-
-    // Scroll indicator
-    if picker.sessions.len() > visible_rows {
-        let scroll_pct = if picker.sessions.len() > 1 {
-            (picker.selected * 100) / (picker.sessions.len() - 1)
-        } else {
-            100
-        };
-        lines.push(Line::from(Span::styled(
-            format!(
-                "  {}/{} ({}%)",
-                picker.selected + 1,
-                picker.sessions.len(),
-                scroll_pct
+        let line = Line::from(vec![
+            Span::styled(if is_sel { "› " } else { "  " }, base.fg(ACCENT)),
+            Span::styled(fit_to_cols(title, title_w), title_style),
+            Span::styled(
+                format!("   {}   ", fit_to_cols(&session.updated, when_w)),
+                if is_sel { base } else { dim },
             ),
-            Style::default().fg(Color::Gray),
+            Span::styled(
+                fit_to_cols(&visible_text(&session.model), model_w),
+                if is_sel { base } else { dim },
+            ),
+        ]);
+        body.push(if is_sel { line.style(sel) } else { line });
+    }
+    if let Some(session) = picker.sessions.get(picker.selected) {
+        let id: String = session.id.chars().take(8).collect();
+        let count = match session.message_count {
+            1 => "1 message".to_string(),
+            n => format!("{n} messages"),
+        };
+        body.push(Line::from(""));
+        body.push(Line::from(Span::styled(
+            format!("{count} · id {}", visible_text(&id)),
+            dim,
         )));
     }
-
-    // Footer
-    lines.push(Line::from(vec![
-        Span::styled(
-            "[Enter]",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" Resume  "),
-        Span::styled(
-            "[Up/Down]",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" Navigate  "),
-        Span::styled(
-            "[Esc]",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" Cancel"),
-    ]));
-
-    let paragraph = Paragraph::new(lines);
-    Widget::render(&paragraph, inner, buf);
+    let mut hint = String::from("↑↓ choose · enter resume · esc close");
+    if total > rows {
+        hint.push_str(&format!(" · {} of {total}", picker.selected + 1));
+    }
+    draw_panel(area, buf, "Resume a session", width, body, &hint);
 }
 
 fn draw_file_picker(app: &AppState, area: Rect, buf: &mut Buffer) {
-    let picker = match &app.file_picker {
-        Some(p) => p,
-        None => return,
+    let Some(picker) = &app.file_picker else {
+        return;
     };
+    let width = panel_width(area, 72);
+    let dim = Style::default().fg(MUTED);
+    let sel = selected_row_style();
+    let cols = width.saturating_sub(4) as usize;
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(" File Reference ");
-
-    let inner = block.inner(area);
-    block.render(area, buf);
-
-    let mut lines: Vec<Line> = Vec::new();
-
-    // Query line
-    let query_display = if picker.query.is_empty() {
-        String::from("type to search...")
+    let mut body = vec![if picker.query.is_empty() {
+        Line::from(vec![
+            Span::styled("@", Style::default().fg(ACCENT)),
+            Span::styled("type to narrow the list", dim),
+        ])
     } else {
-        picker.query.clone()
-    };
-    let query_style = if picker.query.is_empty() {
-        Style::default().fg(Color::DarkGray)
-    } else {
-        Style::default().fg(Color::White)
-    };
-    lines.push(Line::from(Span::styled(
-        format!("  @{query_display}"),
-        query_style,
-    )));
-    lines.push(Line::from(""));
+        Line::from(vec![
+            Span::styled("@", Style::default().fg(ACCENT)),
+            Span::styled(
+                visible_text(&picker.query),
+                Style::default().fg(Color::White),
+            ),
+        ])
+    }];
+    body.push(Line::from(""));
 
-    if picker.matches.is_empty() {
-        if picker.query.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "  Start typing to search files...",
-                Style::default().fg(Color::Gray),
-            )));
+    let total = picker.matches.len();
+    let rows = panel_body_rows(area)
+        .saturating_sub(2)
+        .clamp(3, PICKER_ROWS);
+    if total == 0 {
+        let words = if picker.query.is_empty() {
+            "No files here.".to_string()
         } else {
-            lines.push(Line::from(Span::styled(
-                "  No matching files found.",
-                Style::default().fg(Color::Gray),
-            )));
-        }
+            format!("No files match {}.", visible_text(&picker.query))
+        };
+        body.push(Line::from(Span::styled(words, dim)));
     } else {
-        // Calculate visible rows based on available space
-        let visible_rows = inner.height.saturating_sub(3) as usize; // room for query + divider + footer
-        let end = (picker.scroll_offset + visible_rows).min(picker.matches.len());
-
-        for (i, entry) in picker.matches[picker.scroll_offset..end].iter().enumerate() {
-            let actual_idx = picker.scroll_offset + i;
-            let is_selected = actual_idx == picker.selected;
-
-            let style = if is_selected {
-                Style::default().fg(Color::Black).bg(Color::Cyan)
-            } else {
-                Style::default().fg(Color::White)
-            };
-
-            let icon = if entry.is_dir { "▸ " } else { "  " };
-            let cursor = if is_selected { "> " } else { "  " };
-            let mut display_path = entry.display.clone();
+        let first = window_start(picker.scroll_offset, picker.selected, rows, total);
+        let size_w = 9;
+        let path_w = cols.saturating_sub(2 + 2 + size_w);
+        for (i, entry) in picker.matches.iter().enumerate().skip(first).take(rows) {
+            let is_sel = i == picker.selected;
+            let base = if is_sel { sel } else { Style::default() };
+            let mut path = visible_text(&entry.display);
             if entry.is_dir {
-                display_path.push('/');
+                path.push('/');
             }
-
-            // Truncate if too long
-            let prefix_width = 5usize; // cursor(2) + icon(2) + space(1)
-            let max_path_cols = inner.width.saturating_sub(prefix_width as u16) as usize;
-            let path_cols = unicode_display_width(&display_path);
-            if path_cols > max_path_cols {
-                display_path = truncate_to_width(&display_path, max_path_cols.saturating_sub(3));
-                display_path.push_str("...");
-            }
-
-            lines.push(Line::from(vec![
-                Span::styled(format!("{cursor}{icon}"), style),
-                Span::styled(display_path, style),
-            ]));
-        }
-
-        // Scroll indicator
-        if picker.matches.len() > visible_rows {
-            let scroll_pct = if picker.matches.len() > 1 {
-                (picker.selected * 100) / (picker.matches.len() - 1)
-            } else {
-                100
+            let size = match (entry.is_dir, entry.size) {
+                (false, Some(bytes)) => size_words(bytes),
+                _ => String::new(),
             };
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  {}/{} ({}%)",
-                    picker.selected + 1,
-                    picker.matches.len(),
-                    scroll_pct
+            let path_style = if entry.is_dir {
+                base.fg(ACCENT)
+            } else {
+                base.fg(Color::White)
+            };
+            let line = Line::from(vec![
+                Span::styled(if is_sel { "› " } else { "  " }, base.fg(ACCENT)),
+                Span::styled(fit_to_cols(&path, path_w), path_style),
+                Span::styled(
+                    format!("  {size:>size_w$}"),
+                    if is_sel { base } else { dim },
                 ),
-                Style::default().fg(Color::Gray),
-            )));
+            ]);
+            body.push(if is_sel { line.style(sel) } else { line });
         }
     }
-
-    // Footer
-    lines.push(Line::from(vec![
-        Span::styled(
-            "[Enter]",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" Select  "),
-        Span::styled(
-            "[Up/Down]",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" Navigate  "),
-        Span::styled(
-            "[Esc]",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" Cancel"),
-    ]));
-
-    let paragraph = Paragraph::new(lines);
-    Widget::render(&paragraph, inner, buf);
+    let mut hint = String::from("↑↓ choose · enter add · esc close");
+    if total > rows {
+        hint.push_str(&format!(" · {} of {total}", picker.selected + 1));
+    }
+    draw_panel(area, buf, "Add a file", width, body, &hint);
 }
 
 /// A form value with a block cursor, scrolled so the cursor stays in
@@ -4053,6 +3996,78 @@ mod start_screen_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_draft_wraps_at_newlines_and_the_edge() {
+        let rows = |text: &str, cursor: usize, width: usize| {
+            let (lines, at) = input_layout(text, cursor, width, Style::default());
+            let shown: Vec<String> = lines
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect();
+            (shown, at)
+        };
+        assert_eq!(rows("abc", 3, 10), (vec!["abc ".to_string()], 0));
+        assert_eq!(
+            rows("ab\ncd", 6, 10),
+            (vec!["ab".to_string(), "cd ".to_string()], 1)
+        );
+        assert_eq!(
+            rows("ab\ncd", 2, 10),
+            (vec!["ab ".to_string(), "cd".to_string()], 0)
+        );
+        assert_eq!(
+            rows("abcdefgh", 8, 4),
+            (
+                vec!["abcd".to_string(), "efgh".to_string(), " ".to_string()],
+                2
+            )
+        );
+        // A newline right at the edge doesn't leave an empty row.
+        assert_eq!(
+            rows("abcd\nef", 0, 4).0,
+            vec!["abcd".to_string(), "ef".to_string()]
+        );
+        assert_eq!(
+            rows("日本語", 0, 4).0,
+            vec!["日本".to_string(), "語".to_string()]
+        );
+        // Long lines break after a space, not inside a word.
+        assert_eq!(
+            rows("add a test for every error", 0, 12).0,
+            vec![
+                "add a test ".to_string(),
+                "for every ".to_string(),
+                "error".to_string()
+            ]
+        );
+        // The cursor is found after a soft break too.
+        assert_eq!(rows("add a test for", 11, 12).1, 1);
+    }
+
+    #[test]
+    fn picker_window_moves_only_as_far_as_it_must() {
+        // Short lists never scroll.
+        assert_eq!(window_start(4, 2, 10, 5), 0);
+        // Moving down past the bottom shifts by one.
+        assert_eq!(window_start(0, 12, 12, 30), 1);
+        // Moving back up inside the window keeps it where it was.
+        assert_eq!(window_start(5, 8, 12, 30), 5);
+        // Moving above the window brings the top to the cursor.
+        assert_eq!(window_start(5, 3, 12, 30), 3);
+        // Never past the end.
+        assert_eq!(window_start(25, 29, 12, 30), 18);
+    }
+
+    #[test]
+    fn picker_cells_fit_their_columns() {
+        assert_eq!(fit_to_cols("abc", 5), "abc  ");
+        assert_eq!(fit_to_cols("abcdefgh", 5), "abcd…");
+        assert_eq!(str_cols(&fit_to_cols("日本語のファイル", 7)), 7);
+        assert_eq!(size_words(512), "512 B");
+        assert_eq!(size_words(4300), "4.2 KB");
+        assert_eq!(size_words(1_400_000), "1.3 MB");
+    }
     use ratatui::style::{Color, Style};
 
     const WIDTH: usize = 60;

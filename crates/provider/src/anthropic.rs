@@ -482,7 +482,7 @@ impl LlmProvider for AnthropicProvider {
                     .body(body_str.clone())
                     .send()
                     .await
-                    .map_err(|e| RustyError::Http(e.to_string()))?;
+                    .map_err(crate::request_error)?;
 
                 let status = resp.status();
                 if status.as_u16() == 429 {
@@ -554,7 +554,7 @@ impl LlmProvider for AnthropicProvider {
                             }
                             Some(Err(e)) => {
                                 return Some((
-                                    Err(RustyError::Http(e.to_string())),
+                                    Err(crate::request_error(e)),
                                     (stream, line_buf, tool_calls, st),
                                 ));
                             }
