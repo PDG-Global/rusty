@@ -429,12 +429,15 @@ fn add_rule(ruleset_fd: libc::c_int, rule: &PreparedRule) -> Result<(), String> 
 ///   denied; AF_INET/AF_INET6 only with network allowed. Everything else
 ///   (AF_UNIX, NETLINK, VSOCK, PACKET, ALG, RDS, SMC, ...) is denied —
 ///   AF_UNIX reaches the ssh agent, docker.sock and the user bus.
-/// - With `deny_session_escape`, `setsid` and `setpgid` are denied: a
-///   process that could start a new session or move to another process
-///   group would leave the group the harness reaps after the command and
-///   could write after the protected-set comparison. (The pre-exec hook's
-///   own `setsid` runs before this filter is installed, so the command's
-///   own group is unaffected.)
+/// - With `deny_session_escape`, `setsid`, `setpgid`, `ptrace`,
+///   `process_vm_readv` and `process_vm_writev` are denied: a process
+///   that could start a new session or move to another process group
+///   would leave the group the harness reaps after the command and could
+///   write after the protected-set comparison, and one that could attach
+///   to the harness (same uid, unsandboxed) could write behind the
+///   comparison or read credentials the run stripped from its
+///   environment. (The pre-exec hook's own `setsid` runs before this
+///   filter is installed, so the command's own group is unaffected.)
 ///
 /// Layout (network on, session escape denied):
 ///   0  A = nr
@@ -476,6 +479,9 @@ fn build_socket_filter(
     if deny_session_escape {
         chain.push(libc::SYS_setsid);
         chain.push(libc::SYS_setpgid);
+        chain.push(libc::SYS_ptrace);
+        chain.push(libc::SYS_process_vm_readv);
+        chain.push(libc::SYS_process_vm_writev);
     }
     chain.push(libc::SYS_io_uring_register);
 
@@ -679,6 +685,18 @@ mod tests {
             run_filter(&prog, libc::SYS_setpgid as u32, native, 0),
             "deny"
         );
+        assert_eq!(
+            run_filter(&prog, libc::SYS_ptrace as u32, native, 0),
+            "deny"
+        );
+        assert_eq!(
+            run_filter(&prog, libc::SYS_process_vm_readv as u32, native, 0),
+            "deny"
+        );
+        assert_eq!(
+            run_filter(&prog, libc::SYS_process_vm_writev as u32, native, 0),
+            "deny"
+        );
         // The rest of the chain is unaffected: sockets still denied,
         // ordinary syscalls still pass.
         assert_eq!(
@@ -691,6 +709,18 @@ mod tests {
         assert_eq!(run_filter(&prog, libc::SYS_setsid as u32, native, 0), "allow");
         assert_eq!(
             run_filter(&prog, libc::SYS_setpgid as u32, native, 0),
+            "allow"
+        );
+        assert_eq!(
+            run_filter(&prog, libc::SYS_ptrace as u32, native, 0),
+            "allow"
+        );
+        assert_eq!(
+            run_filter(&prog, libc::SYS_process_vm_readv as u32, native, 0),
+            "allow"
+        );
+        assert_eq!(
+            run_filter(&prog, libc::SYS_process_vm_writev as u32, native, 0),
             "allow"
         );
     }

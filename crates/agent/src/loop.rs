@@ -323,7 +323,11 @@ impl Agent {
     /// Leave plan mode without approval flow, restoring the previous mode.
     pub fn exit_plan_mode(&mut self) {
         if self.is_planning() {
-            self.permission_mode = self.pre_plan_mode;
+            // Through the setter: the bypass + yolo pair is refused there
+            // whatever route the modes took to get here. The setters
+            // already make the pair unreachable; this keeps every mode
+            // change on the one checked route.
+            self.set_permission_mode(self.pre_plan_mode);
         }
     }
 

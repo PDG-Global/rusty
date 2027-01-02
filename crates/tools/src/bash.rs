@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{Tool, ToolContext, ToolResult};
 
@@ -962,9 +962,26 @@ impl Tool for BashTool {
 
         // Under yolo the command's process group is reaped before the
         // protected set is judged, so nothing it left behind keeps writing
-        // after the comparison.
-        if guard.is_some() {
+        // after the comparison. SIGKILL does not take effect instantly: a
+        // member that has not been scheduled yet can still finish a write
+        // behind the restore walk, so the reap is not done until the group
+        // is confirmed gone. A group that outlives the bound fails closed:
+        // the set cannot be judged, so it is restored and the run stops.
+        if let Some(snap) = &guard {
             kill_process_group(pid);
+            if let Err(e) = wait_for_group_death(pid, GROUP_REAP_BOUND) {
+                let note = match snap.verify_and_restore(&ctx.working_dir) {
+                    Ok(_) => "the protected set was restored from its snapshot",
+                    Err(re) => {
+                        warn!("restore after an unfinished reap failed: {re}");
+                        "the protected set could not be restored"
+                    }
+                };
+                return Err(RustyError::ProtectedSetViolation(format!(
+                    "the command's process group would not die ({e}); the protected set cannot \
+                     be judged, {note} and the run is stopped"
+                )));
+            }
         }
         if let Some(snap) = &guard {
             let changed = snap.verify_and_restore(&ctx.working_dir).map_err(|e| {
@@ -1039,6 +1056,51 @@ fn kill_process_group(pid: Option<u32>) {
     }
     #[cfg(not(unix))]
     let _ = pid;
+}
+
+/// Bound on waiting for a killed group's death before the protected set
+/// is judged. Normally milliseconds (the SIGKILL lands and the members
+/// are reaped); the bound only expires on something pathological (an
+/// unkillable member, a zombie nobody collects), and then the judge
+/// fails closed.
+const GROUP_REAP_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait (bounded) until no process remains in the group led by `pid`.
+///
+/// A sent SIGKILL is not a death: a member that has not been scheduled
+/// yet can still finish a write behind the restore walk, so the caller
+/// must not judge the protected set until the group is confirmed gone
+/// (`kill(-pgid, 0)` reporting `ESRCH`). Ok only on that confirmation;
+/// anything else — including the bound expiring — is an error, and the
+/// caller fails closed. Blocks the thread until then: the normal wait is
+/// a few poll intervals.
+fn wait_for_group_death(pid: Option<u32>, bound: std::time::Duration) -> Result<(), String> {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let pgid = pid as libc::pid_t;
+        let deadline = std::time::Instant::now() + bound;
+        loop {
+            // SAFETY: signal 0 probes existence only; a negative pid
+            // targets the process group.
+            let rc = unsafe { libc::kill(-pgid, 0) };
+            // EPERM (the group exists but is not ours to signal) is not
+            // a confirmation: treat as alive and let the bound decide.
+            if rc == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "process group {pgid} still has members after {bound:?}"
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (pid, bound);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1788,5 +1850,47 @@ mod tests {
             "an in-workspace symlink must stay allowed"
         );
         assert!(check_bash_paths("sort -o s empty.txt", &ws).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fully_reaped_group_is_gone_before_the_bound() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("0")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id();
+        child.wait().unwrap();
+        assert!(
+            wait_for_group_death(Some(pgid), std::time::Duration::from_secs(2)).is_ok(),
+            "a group whose only member was reaped must be confirmed gone"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreaped_group_expires_the_reap_bound_fail_closed() {
+        use std::os::unix::process::CommandExt;
+        // The only member is a dead-but-unreaped child of this test: its
+        // zombie keeps the group in existence, so no probe can confirm
+        // the group gone. The bound must expire and fail closed.
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id();
+        // SAFETY: plain syscall; a negative pid targets the process group.
+        unsafe {
+            libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
+        }
+        let res = wait_for_group_death(Some(pgid), std::time::Duration::from_millis(200));
+        assert!(
+            res.is_err(),
+            "an un-reaped member must expire the bound fail closed, got: {res:?}"
+        );
+        child.wait().unwrap(); // reap the zombie: clean up
     }
 }

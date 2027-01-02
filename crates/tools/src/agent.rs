@@ -6,6 +6,7 @@ use rusty_core::{CancelToken, PermissionLevel, RustyError};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
+use tracing::warn;
 
 use crate::{background::BackgroundManager, Tool, ToolContext, ToolResult};
 
@@ -58,7 +59,7 @@ impl Tool for AgentTool {
          - Prefer 'coder' for tasks that require file modifications.\n\
          - Provide a concise description (3-5 words) for UI display.\n\
          - To resume a previous subagent, pass its agent_id via the resume parameter.\n\
-         - To run in background (fire-and-forget), set run_in_background to true. Query results later with task_output."
+         - To run in background (fire-and-forget), set run_in_background to true. Query results later with task_output. (Refused under yolo: the sub-agent then runs in the foreground.)"
     }
 
     fn input_schema(&self) -> Value {
@@ -136,8 +137,19 @@ impl Tool for AgentTool {
             format!("{task}\n\nAdditional context: {context}")
         };
 
+        // Under yolo a background request is refused and the sub-agent
+        // runs in the foreground: a detached sub-agent's guard would race
+        // the parent's restore of the same tree, and a protected-set
+        // violation must end the parent run — only the foreground path
+        // propagates it. The result says the run was forced foreground.
+        let forced_foreground = run_in_background
+            && ctx.approval_mode == rusty_core::permissions::ApprovalMode::Yolo;
+        if forced_foreground {
+            warn!("refusing run_in_background under yolo: the sub-agent runs in the foreground");
+        }
+
         // Background mode: spawn without awaiting
-        if run_in_background {
+        if run_in_background && !forced_foreground {
             let manager = self.background_manager.as_ref().ok_or_else(|| {
                 RustyError::Tool("Background mode not available".into())
             })?;
@@ -210,7 +222,7 @@ impl Tool for AgentTool {
         {
             Ok(result) => {
                 let status = if result.resumed { "resumed" } else { "completed" };
-                let output = format!(
+                let mut output = format!(
                     "agent_id: {}\n\
                      actual_subagent_type: {}\n\
                      status: {}\n\n\
@@ -218,6 +230,12 @@ impl Tool for AgentTool {
                      {}",
                     result.agent_id, result.subagent_type, status, result.result
                 );
+                if forced_foreground {
+                    output = format!(
+                        "(run_in_background is refused under yolo: this sub-agent ran in the \
+                         foreground)\n\n{output}"
+                    );
+                }
                 Ok(ToolResult::success(output))
             }
             Err(e) => {
@@ -276,6 +294,103 @@ mod tests {
         assert!(
             matches!(err, RustyError::ProtectedSetViolation(_)),
             "the violation must reach the caller, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_subagents_are_forced_foreground_under_yolo() {
+        // run_in_background under yolo must not spawn a detached
+        // sub-agent: its guard would race the parent's restore of the
+        // same tree, and a protected-set violation has to end the parent
+        // run — only the foreground path propagates it. The request is
+        // refused as background and the run happens in the foreground,
+        // visibly: no task_id is handed out.
+        let spawn_fn: SubAgentFn = Arc::new(
+            |_task: String,
+             _kind: String,
+             _resume: String,
+             _wd: PathBuf,
+             _cancel: Option<CancelToken>|
+             -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<SubagentResult, RustyError>,
+                        > + Send,
+                >,
+            > {
+                Box::pin(async {
+                    Ok(SubagentResult {
+                        agent_id: "a1".into(),
+                        subagent_type: "explore".into(),
+                        result: "done".into(),
+                        resumed: false,
+                    })
+                })
+            },
+        );
+        let tool = AgentTool {
+            spawn_fn,
+            background_manager: None,
+        };
+        let ctx = ToolContext {
+            working_dir: PathBuf::from("."),
+            permission_mode: rusty_core::PermissionMode::Default,
+            approval_mode: rusty_core::permissions::ApprovalMode::Yolo,
+            cancel: None,
+            on_question: None,
+        };
+        let out = tool
+            .execute(json!({"task": "probe", "run_in_background": true}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            out.content.contains("ran in the foreground"),
+            "the forced foreground must be visible in the result, got: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("task_id"),
+            "no background task must be registered, got: {}",
+            out.content
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forced_foreground_violation_still_ends_the_parent_run() {
+        // The reason background is refused under yolo: the violation must
+        // reach the parent run, and only the foreground path carries it.
+        let spawn_fn: SubAgentFn = Arc::new(
+            |_task: String,
+             _kind: String,
+             _resume: String,
+             _wd: PathBuf,
+             _cancel: Option<CancelToken>|
+             -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<SubagentResult, RustyError>,
+                        > + Send,
+                >,
+            > { Box::pin(async { Err(RustyError::ProtectedSetViolation("probe".into())) }) },
+        );
+        let tool = AgentTool {
+            spawn_fn,
+            background_manager: None,
+        };
+        let ctx = ToolContext {
+            working_dir: PathBuf::from("."),
+            permission_mode: rusty_core::PermissionMode::Default,
+            approval_mode: rusty_core::permissions::ApprovalMode::Yolo,
+            cancel: None,
+            on_question: None,
+        };
+        let err = tool
+            .execute(json!({"task": "probe", "run_in_background": true}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RustyError::ProtectedSetViolation(_)),
+            "the violation must reach the caller even from a background request, got: {err}"
         );
     }
 }
