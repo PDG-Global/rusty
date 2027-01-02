@@ -278,6 +278,16 @@ pub fn draw(app: &mut AppState, area: Rect, buf: &mut Buffer) {
 
     // The working line sits above the input while a reply streams.
     let working_height: u16 = if app.is_streaming && prompt_panel.is_none() { 1 } else { 0 };
+    // The slash menu takes its own rows above the input, so it never covers
+    // the conversation: up to 8 commands plus a hint line.
+    let menu_height: u16 = match (&app.autocomplete, &prompt_panel) {
+        (Some(ac), None) if !ac.matches.is_empty() => {
+            let rows = (ac.matches.len() as u16).min(SLASH_MENU_ROWS) + 1;
+            // Leave the chat at least 3 rows.
+            rows.min(main_area.height.saturating_sub(input_height + todo_height + working_height + 4))
+        }
+        _ => 0,
+    };
 
     let mut constraints = vec![Constraint::Min(1)]; // Chat area
     if todo_height > 0 {
@@ -285,6 +295,9 @@ pub fn draw(app: &mut AppState, area: Rect, buf: &mut Buffer) {
     }
     if working_height > 0 {
         constraints.push(Constraint::Length(working_height));
+    }
+    if menu_height > 0 {
+        constraints.push(Constraint::Length(menu_height));
     }
     constraints.push(Constraint::Length(input_height)); // Input area (or permission prompt)
     constraints.push(Constraint::Length(1)); // Status bar
@@ -305,35 +318,18 @@ pub fn draw(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         draw_working_line(app, chunks[idx], buf);
         idx += 1;
     }
-    let input_area_idx = idx;
+    if menu_height > 0 {
+        if let Some(ac) = &app.autocomplete {
+            draw_slash_menu(ac, chunks[idx], buf);
+        }
+        idx += 1;
+    }
     match (prompt_panel, app.permission_prompt.as_ref()) {
         (Some(panel), Some(prompt)) => draw_permission_panel(prompt, panel, chunks[idx], buf),
         _ => draw_input(app, chunks[idx], buf),
     }
     idx += 1;
     draw_status(app, chunks[idx], buf);
-
-    // Overlay autocomplete dropdown — prefer below input, fall back to above
-    if let Some(ref ac) = app.autocomplete {
-        if !ac.matches.is_empty() {
-            let input_area = chunks[input_area_idx];
-            let x = input_area.x + 1;
-            let width = input_area.width.saturating_sub(2);
-
-            // How many rows does the dropdown need?
-            let needed = (ac.matches.len() as u16).min(8u16);
-            let below_y = input_area.y + input_area.height;
-            let space_below = main_area.height.saturating_sub(below_y).saturating_sub(1);
-
-            if space_below >= needed {
-                // Enough space below input
-                draw_autocomplete(ac, x, below_y, width, false, 0, main_area, buf);
-            } else {
-                // Not enough below; render above the input area
-                draw_autocomplete(ac, x, 0, width, true, input_area.y, main_area, buf);
-            }
-        }
-    }
 
     // Overlay session picker if active
     if app.session_picker.is_some() {
@@ -3593,104 +3589,59 @@ fn draw_question_prompt(app: &AppState, area: Rect, buf: &mut Buffer) {
     }
 }
 
-fn draw_autocomplete(
-    ac: &AutocompleteState,
-    x: u16,
-    y: u16,
-    width: u16,
-    render_above: bool,
-    anchor_y: u16, // bottom of input area (for above mode)
-    screen_area: Rect,
-    buf: &mut Buffer,
-) {
-    let max_visible = 8u16;
-    let count = ac.matches.len() as u16;
-    if count == 0 {
+/// How many commands the slash menu shows at once.
+const SLASH_MENU_ROWS: u16 = 8;
+
+/// The slash menu: one command per row with its description, the
+/// highlighted one marked, and a hint line under them.
+fn draw_slash_menu(ac: &AutocompleteState, area: Rect, buf: &mut Buffer) {
+    if area.height == 0 || ac.matches.is_empty() {
         return;
     }
-
-    let (y_pos, visible) = if render_above {
-        let available = anchor_y.saturating_sub(1); // 1 row gap from input top
-        let vis = count.min(max_visible).min(available);
-        if vis == 0 {
-            return;
-        }
-        // Position above anchor_y with a 1-row gap
-        (anchor_y.saturating_sub(vis + 1), vis)
-    } else {
-        let available = screen_area.height.saturating_sub(y).saturating_sub(1);
-        let vis = count.min(max_visible).min(available);
-        if vis == 0 {
-            return;
-        }
-        (y, vis)
-    };
-
-    // Calculate scroll offset so the selected item is always visible
-    let selected = ac.selected as u16;
-    let scroll_offset = if selected < visible {
-        0u16
-    } else {
-        // selected is beyond the visible window; scroll to keep it at the bottom
-        selected - visible + 1
-    };
-
-    let area = Rect {
-        x,
-        y: y_pos,
-        width: width.min(screen_area.width.saturating_sub(x)),
-        height: visible,
-    };
-
-    let selected_style = Style::default().fg(Color::Black).bg(Color::Cyan);
-    let normal_style = Style::default().fg(Color::White);
-    let desc_style = Style::default().fg(Color::DarkGray);
-
-    for i in 0..visible as usize {
-        let match_idx = scroll_offset as usize + i;
-        if match_idx >= ac.matches.len() {
-            break;
-        }
-        let (ref name, ref desc) = ac.matches[match_idx];
-        let row_y = area.y + i as u16;
-        let is_selected = match_idx == ac.selected;
-        let style = if is_selected {
-            selected_style
+    let rows = (area.height - 1) as usize;
+    let selected = ac.selected.min(ac.matches.len() - 1);
+    // Keep the highlighted command in view.
+    let first = (selected + 1).saturating_sub(rows.max(1));
+    let name_w = ac.matches.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0) + 4;
+    let width = area.width as usize;
+    let sel_style = Style::default()
+        .fg(Color::Rgb(255, 211, 184))
+        .bg(Color::Rgb(58, 36, 24))
+        .add_modifier(Modifier::BOLD);
+    for (i, (name, desc)) in ac.matches.iter().enumerate().skip(first).take(rows) {
+        let y = area.y + (i - first) as u16;
+        let is_sel = i == selected;
+        let (marker, name_style, desc_style) = if is_sel {
+            ("› ", sel_style.fg(ACCENT), sel_style)
         } else {
-            normal_style
+            ("  ", Style::default().fg(Color::White), Style::default().fg(MUTED))
         };
-
-        // Clear row
-        for col in 0..area.width {
-            buf[(area.x + col, row_y)].set_char(' ').set_style(style);
-        }
-
-        // Draw command name
-        let name_chars: Vec<char> = name.chars().collect();
-        for (ci, &ch) in name_chars.iter().enumerate() {
-            let col = ci as u16;
-            if col + 1 >= area.width {
-                break;
-            }
-            buf[(area.x + col, row_y)].set_char(ch).set_style(style);
-        }
-
-        // Draw description right-aligned if space permits
-        let desc_text = desc.as_str();
-        let desc_len = desc_text.chars().count() as u16;
-        let name_len = name_chars.len() as u16;
-        let min_gap = 2u16;
-        if !is_selected && name_len + min_gap + desc_len < area.width {
-            let desc_start = area.width.saturating_sub(desc_len);
-            for (ci, ch) in desc_text.chars().enumerate() {
-                let col = desc_start + ci as u16;
-                if col >= area.width {
-                    break;
-                }
-                buf[(area.x + col, row_y)].set_char(ch).set_style(desc_style);
+        let mut spans = vec![
+            Span::raw("  "),
+            Span::styled(marker, name_style),
+            Span::styled(format!("{name:<name_w$}"), if is_sel { sel_style } else { name_style }),
+            Span::styled(desc.clone(), desc_style),
+        ];
+        spans = fit_spans(spans, width);
+        if is_sel {
+            let used: usize = spans.iter().map(|s| unicode_display_width(&s.content)).sum();
+            if used < width {
+                spans.push(Span::styled(" ".repeat(width - used), sel_style));
             }
         }
+        buf.set_line(area.x, y, &Line::from(spans), area.width);
     }
+    let more = ac.matches.len().saturating_sub(rows);
+    let mut hint = String::from("  ↑↓ choose · tab or enter to pick · esc to close");
+    if more > 0 {
+        hint.push_str(&format!(" · {} of {} shown", rows, ac.matches.len()));
+    }
+    buf.set_line(
+        area.x,
+        area.y + area.height - 1,
+        &Line::from(fit_spans(vec![Span::styled(hint, Style::default().fg(MUTED))], width)),
+        area.width,
+    );
 }
 
 /// Colour a task line rendered by `TaskRegistry::render_for_tool_output`
@@ -4356,5 +4307,68 @@ mod conversation_tests {
         assert_eq!(crate::app::turn_footer(9, 0, 0), "Done in 9s");
         assert_eq!(crate::app::turn_footer(65, 1, 950), "Done in 1m 05s · 1 tool · 950 tokens");
         assert_eq!(crate::app::duration_label(3725), "1h 02m");
+    }
+}
+
+#[cfg(test)]
+mod slash_menu_tests {
+    use super::*;
+    use crate::app::ChatMessage;
+
+    fn screen(app: &mut AppState, w: u16, h: u16) -> Vec<String> {
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        draw(app, area, &mut buf);
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect()
+    }
+
+    fn typed(input: &str) -> AppState {
+        let mut app = AppState::default();
+        app.messages.push(ChatMessage {
+            role: MessageRole::Assistant,
+            content: "Last line of the answer.".into(),
+            tool_blocks: vec![],
+            footer: None,
+        });
+        app.input = input.to_string();
+        app.cursor_pos = input.len();
+        app.autocomplete = AutocompleteState::compute(input);
+        app
+    }
+
+    #[test]
+    fn menu_sits_above_the_input_with_descriptions() {
+        let mut app = typed("/re");
+        let rows = screen(&mut app, 80, 20);
+        let input_top = rows.iter().position(|r| r.starts_with('╭')).unwrap();
+        assert!(rows[input_top - 1].contains("↑↓ choose · tab or enter to pick · esc to close"), "{rows:#?}");
+        assert!(rows[input_top - 3].starts_with("  › /resume"), "{rows:#?}");
+        assert!(rows[input_top - 3].contains("Resume a saved session"));
+        assert!(rows[input_top - 2].starts_with("    /rename"), "{rows:#?}");
+        assert!(rows[input_top - 2].contains("Rename current session"));
+        // The conversation is not covered.
+        assert!(rows.iter().any(|r| r.contains("Last line of the answer.")), "{rows:#?}");
+    }
+
+    #[test]
+    fn long_menu_scrolls_to_keep_the_highlight_in_view() {
+        let mut app = typed("/");
+        let total = app.autocomplete.as_ref().unwrap().matches.len();
+        assert!(total > SLASH_MENU_ROWS as usize);
+        app.autocomplete.as_mut().unwrap().selected = total - 1;
+        let rows = screen(&mut app, 80, 30);
+        assert!(rows.iter().any(|r| r.starts_with("  › /quit")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains(&format!("8 of {total} shown"))), "{rows:#?}");
+    }
+
+    #[test]
+    fn menu_never_squeezes_the_chat_below_three_rows() {
+        let mut app = typed("/");
+        let rows = screen(&mut app, 60, 12);
+        assert_eq!(rows.len(), 12);
+        // Short terminal: the hint line still shows, with fewer commands.
+        assert!(rows.iter().any(|r| r.contains("esc to close")), "{rows:#?}");
     }
 }
