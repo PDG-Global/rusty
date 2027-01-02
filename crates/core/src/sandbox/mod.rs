@@ -642,9 +642,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let work = tmp.path().join("work");
+        let tmpdir = tmp.path().join("t");
         std::fs::create_dir(&home).unwrap();
         std::fs::create_dir(&work).unwrap();
-        let env = env(&[("HOME", home.to_str().unwrap())]);
+        std::fs::create_dir(&tmpdir).unwrap();
+        // TMPDIR explicitly: a default /tmp root would be an ancestor of the
+        // fixture home and the home-ancestor refusal would (correctly) trip.
+        let env = env(&[
+            ("HOME", home.to_str().unwrap()),
+            ("TMPDIR", tmpdir.to_str().unwrap()),
+        ]);
         Layout {
             _tmp: tmp,
             home,
