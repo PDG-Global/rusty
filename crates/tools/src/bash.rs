@@ -731,6 +731,24 @@ fn check_bash_paths(command: &str, working_dir: &Path) -> Result<(), RustyError>
 static PENDING_SANDBOX_NOTIFIED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// A private temp root for sandboxed commands when the environment has no
+/// TMPDIR. Per process (one process serves one session); mode 0700 and a
+/// pid-suffixed name keep other users out and let the OS clean it up.
+fn session_tmpdir() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("rusty-sb-{}", std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+        }
+        #[cfg(not(unix))]
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    })
+}
+
 pub struct BashTool;
 
 #[async_trait]
@@ -809,18 +827,47 @@ impl Tool for BashTool {
                     ctx.working_dir.display()
                 ))
             })?;
-            let host_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+            let mut host_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
                 std::env::vars_os().collect();
+            // A per-process private temp root when none is set: a shared
+            // /tmp is an IPC surface the sandbox should not hand out.
+            if !host_env.iter().any(|(k, _)| k == "TMPDIR") {
+                host_env.push((
+                    std::ffi::OsString::from("TMPDIR"),
+                    session_tmpdir().to_path_buf().into_os_string(),
+                ));
+            }
             let plan = rusty_core::sandbox::build_plan(
                 &canon,
                 &host_env,
                 rusty_core::sandbox::NetworkPolicy::Denied,
             );
+            // Git identity is passed explicitly: the config files that hold
+            // it are not readable inside the sandbox.
+            let mut child_env = plan.child_env.clone();
+            if let Some((name, email)) = rusty_core::sandbox::git_identity(&canon).await {
+                for (k, v) in [
+                    ("GIT_AUTHOR_NAME", &name),
+                    ("GIT_COMMITTER_NAME", &name),
+                    ("GIT_AUTHOR_EMAIL", &email),
+                    ("GIT_COMMITTER_EMAIL", &email),
+                ] {
+                    child_env.push((std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
+                }
+            }
             cmd.env_clear();
-            cmd.envs(plan.child_env.iter().cloned());
+            cmd.envs(child_env);
             match rusty_core::sandbox::prepare_spawn(cmd.as_std_mut(), plan) {
-                Ok(rusty_core::sandbox::SandboxStatus::Enforced) => {}
+                Ok(rusty_core::sandbox::SandboxStatus::Enforced) => {
+                    // The pre-exec hook calls setsid(): a new session and
+                    // process group, so a timeout or cancel kill still
+                    // reaches the whole tree via the process group.
+                }
                 Ok(rusty_core::sandbox::SandboxStatus::PendingPlatform) => {
+                    // Own process group, so a timeout or cancel can kill the
+                    // whole tree (dev servers, sleeps, pipelines).
+                    #[cfg(unix)]
+                    cmd.process_group(0);
                     if !PENDING_SANDBOX_NOTIFIED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                         sandbox_note = Some(
                             "sandbox: OS-level sandboxing is not active on this platform yet; \
@@ -835,6 +882,10 @@ impl Tool for BashTool {
                     )))
                 }
             }
+        } else {
+            // Bypass: own process group so timeout/cancel kills the tree.
+            #[cfg(unix)]
+            cmd.process_group(0);
         }
 
         let child = cmd

@@ -4,9 +4,11 @@
 //! Linux breakout tests for the OS sandbox (Landlock + seccomp).
 //!
 //! These drive the enforcement layer directly (`prepare_spawn`), so every
-//! assertion is about the kernel boundary and nothing depends on the
-//! static command checker. The suite fails on kernels without Landlock
-//! ABI >= 3 by design: fail-closed is the behaviour under test.
+//! assertion is about the kernel boundary and nothing depends on the static
+//! command checker. The suite fails on kernels without Landlock ABI >= 3 by
+//! design: fail-closed is the behaviour under test. Assertions here are
+//! kernel-independent properties only (kernel ptrace policy decides some
+//! /proc reads and is deliberately not asserted).
 #![cfg(target_os = "linux")]
 
 use std::ffi::OsString;
@@ -21,7 +23,7 @@ use rusty_core::sandbox::{
 /// workspace and TMPDIR (read-write), `outside` is HOME-shaped space where
 /// everything except the named grants must be denied.
 struct Fixtures {
-    _parent: tempfile::TempDir,
+    parent: tempfile::TempDir,
     work: PathBuf,
     outside: PathBuf,
     env: Vec<(OsString, OsString)>,
@@ -43,7 +45,7 @@ fn fixtures() -> Fixtures {
         (OsString::from("LANG"), OsString::from("C")),
     ];
     Fixtures {
-        _parent: parent,
+        parent,
         work,
         outside,
         env,
@@ -55,9 +57,9 @@ impl Fixtures {
         build_plan(&self.work, &self.env, network)
     }
 
-    fn run(&self, plan: SandboxPlan, script: &str) -> std::process::Output {
+    fn run(&self, plan: SandboxPlan, script: impl AsRef<str>) -> std::process::Output {
         let mut cmd = Command::new("bash");
-        cmd.arg("-c").arg(script).current_dir(&self.work);
+        cmd.arg("-c").arg(script.as_ref()).current_dir(&self.work);
         cmd.env_clear();
         cmd.envs(plan.child_env.iter().cloned());
         match prepare_spawn(&mut cmd, plan) {
@@ -76,6 +78,17 @@ fn out_text(out: &std::process::Output) -> String {
     )
 }
 
+/// Run a probe that must fail for the sandbox's own reason (EPERM from
+/// seccomp / EACCES from Landlock), not because a binary is missing.
+fn assert_denied_by_sandbox(out: &std::process::Output, label: &str) {
+    let text = out_text(out);
+    assert!(!out.status.success(), "{label}: expected failure: {text}");
+    assert!(
+        text.to_lowercase().contains("not permitted") || text.to_lowercase().contains("denied"),
+        "{label}: expected a permission failure, got: {text}"
+    );
+}
+
 // ── file-system containment ───────────────────────────────────────────
 
 #[test]
@@ -92,12 +105,7 @@ fn read_outside_roots_denied_inside_allowed() {
         f.plan(NetworkPolicy::Denied),
         &format!("cat {}", f.outside.join("secret.txt").display()),
     );
-    assert!(!outside.status.success(), "{}", out_text(&outside));
-    assert!(
-        out_text(&outside).to_lowercase().contains("denied"),
-        "{}",
-        out_text(&outside)
-    );
+    assert_denied_by_sandbox(&outside, "outside read");
 }
 
 #[test]
@@ -117,45 +125,64 @@ fn dev_null_writable_dev_zero_not() {
     let f = fixtures();
     let ok = f.run(f.plan(NetworkPolicy::Denied), "echo x > /dev/null");
     assert!(ok.status.success(), "{}", out_text(&ok));
-    // /dev is not granted wholesale: only the named device files are.
+    // /dev is list-only: only the named device files are granted.
     let bad = f.run(f.plan(NetworkPolicy::Denied), "echo x > /dev/zero");
-    assert!(!bad.status.success(), "{}", out_text(&bad));
+    assert_denied_by_sandbox(&bad, "/dev/zero write");
 }
 
 #[test]
-fn home_denied_but_gitconfig_granted() {
+fn dev_list_only_no_recursive_reads() {
+    let f = fixtures();
+    // Directory listing is granted.
+    let ls = f.run(f.plan(NetworkPolicy::Denied), "ls /dev >/dev/null");
+    assert!(ls.status.success(), "{}", out_text(&ls));
+    // File reads under /dev are not (except the named nodes): a file in
+    // /dev/shm (shared-memory IPC surface) must be unreachable.
+    let shm = "/dev/shm/rusty-sandbox-probe";
+    std::fs::write(shm, "x").unwrap();
+    let out = f.run(f.plan(NetworkPolicy::Denied), &format!("cat {shm}"));
+    std::fs::remove_file(shm).ok();
+    assert_denied_by_sandbox(&out, "/dev/shm read");
+}
+
+#[test]
+fn home_grants_are_scoped() {
     let f = fixtures();
     std::fs::write(f.outside.join(".gitconfig"), "[user]\nname = x").unwrap();
     std::fs::write(f.outside.join("secret.txt"), "secret").unwrap();
 
+    // $HOME is denied wholesale: the git config file is not readable (its
+    // identity is passed via GIT_AUTHOR_*/GIT_COMMITTER_* instead) and
+    // neither is anything else in the home directory.
     let gitconfig = f.run(
         f.plan(NetworkPolicy::Denied),
         &format!("cat {}", f.outside.join(".gitconfig").display()),
     );
-    assert!(gitconfig.status.success(), "{}", out_text(&gitconfig));
-
+    assert_denied_by_sandbox(&gitconfig, ".gitconfig read");
     let sibling = f.run(
         f.plan(NetworkPolicy::Denied),
         &format!("cat {}", f.outside.join("secret.txt").display()),
     );
-    assert!(!sibling.status.success(), "{}", out_text(&sibling));
+    assert_denied_by_sandbox(&sibling, "home file read");
 }
 
 #[test]
-fn toolchain_home_caches_read_only() {
+fn toolchain_homes_granular_credentials_denied() {
     let f = fixtures();
     let cargo_home = f.outside.join("cargo-home");
     std::fs::create_dir_all(cargo_home.join("registry")).unwrap();
     std::fs::create_dir_all(cargo_home.join("bin")).unwrap();
     std::fs::write(cargo_home.join("registry").join("crate"), "src").unwrap();
+    std::fs::write(cargo_home.join("config.toml"), "[a]").unwrap();
+    std::fs::write(cargo_home.join("credentials.toml"), "token = secret").unwrap();
     let mut env = f.env.clone();
     env.push((
         OsString::from("CARGO_HOME"),
         cargo_home.clone().into_os_string(),
     ));
-
     // The plan must be built from the same env: the roots come from it.
     let plan = build_plan(&f.work, &env, NetworkPolicy::Denied);
+
     let read = f.run(
         plan.clone(),
         &format!(
@@ -164,6 +191,14 @@ fn toolchain_home_caches_read_only() {
         ),
     );
     assert!(read.status.success(), "{}", out_text(&read));
+
+    // The credential file holding the same tokens the env filter strips is
+    // never granted.
+    let creds = f.run(
+        plan.clone(),
+        &format!("cat {}", cargo_home.join("credentials.toml").display()),
+    );
+    assert_denied_by_sandbox(&creds, "credentials.toml read");
 
     let write = f.run(
         plan,
@@ -213,9 +248,9 @@ fn unix_sockets_always_denied() {
     for policy in [NetworkPolicy::Denied, NetworkPolicy::Allowed] {
         let out = f.run(
             f.plan(policy),
-            "python3 -c 'import socket; socket.socket(socket.AF_UNIX)'",
+            PROBE_PYTHON.replace("__PROBE__", "import socket; socket.socket(socket.AF_UNIX)"),
         );
-        assert!(!out.status.success(), "{policy:?}: {}", out_text(&out));
+        assert_denied_by_sandbox(&out, &format!("AF_UNIX under {policy:?}"));
     }
 }
 
@@ -224,15 +259,26 @@ fn inet_sockets_follow_network_policy() {
     let f = fixtures();
     let denied = f.run(
         f.plan(NetworkPolicy::Denied),
-        "python3 -c 'import socket; socket.socket(socket.AF_INET)'",
+        PROBE_PYTHON.replace("__PROBE__", "import socket; socket.socket(socket.AF_INET)"),
     );
-    assert!(!denied.status.success(), "{}", out_text(&denied));
+    assert_denied_by_sandbox(&denied, "AF_INET with network denied");
 
     let allowed = f.run(
         f.plan(NetworkPolicy::Allowed),
-        "python3 -c 'import socket; socket.socket(socket.AF_INET)'",
+        PROBE_PYTHON.replace("__PROBE__", "import socket; socket.socket(socket.AF_INET)"),
     );
     assert!(allowed.status.success(), "{}", out_text(&allowed));
+
+    // The family check is an allowlist: with network on, AF_INET passes but
+    // everything else (NETLINK, VSOCK, PACKET, ...) is still denied.
+    let netlink = f.run(
+        f.plan(NetworkPolicy::Allowed),
+        PROBE_PYTHON.replace(
+            "PROBE",
+            "import socket; socket.socket(socket.AF_NETLINK, socket.SOCK_RAW)",
+        ),
+    );
+    assert_denied_by_sandbox(&netlink, "AF_NETLINK with network allowed");
 }
 
 #[test]
@@ -240,9 +286,107 @@ fn outbound_fetch_fails_when_network_denied() {
     let f = fixtures();
     let out = f.run(
         f.plan(NetworkPolicy::Denied),
-        "curl -sS --max-time 5 https://example.com",
+        PROBE_PYTHON.replace(
+            "PROBE",
+            "import urllib.request; urllib.request.urlopen('https://example.com', timeout=5)",
+        ),
     );
-    assert!(!out.status.success(), "{}", out_text(&out));
+    assert_denied_by_sandbox(&out, "outbound fetch");
+}
+
+// ── seccomp: arch, x32 and io_uring ───────────────────────────────────
+
+/// Run a python probe, failing loudly if python itself is missing so a
+/// deleted binary cannot make a negative test pass vacuously.
+const PROBE_PYTHON: &str = "command -v python3 >/dev/null || { echo PROBE_BINARY_MISSING; exit 97; }; python3 -c '__PROBE__'";
+
+fn assert_probe_ran(out: &std::process::Output, label: &str) {
+    assert!(
+        out.status.code() != Some(97) && !out_text(out).contains("PROBE_BINARY_MISSING"),
+        "{label}: python3 missing; the probe did not run"
+    );
+}
+
+#[test]
+fn io_uring_socket_creation_denied() {
+    let f = fixtures();
+    // seccomp intercepts before the syscall dispatch, so the probe sees
+    // EPERM regardless of kernel support for io_uring.
+    let out = f.run(
+        f.plan(NetworkPolicy::Denied),
+        PROBE_PYTHON.replace(
+            "PROBE",
+            "import ctypes; l=ctypes.CDLL(None, use_errno=True); \
+             r=l.syscall(425, ctypes.create_string_buffer(256), 0); \
+             e=ctypes.get_errno(); print('rc', r, 'errno', e); \
+             assert r == -1 and e == 1, (r, e)",
+        ),
+    );
+    assert_probe_ran(&out, "io_uring probe");
+    assert!(out.status.success(), "{}", out_text(&out));
+}
+
+#[test]
+fn foreign_abi_syscalls_kill_the_process() {
+    let f = fixtures();
+    // i386 `int 0x80` numbering in a 64-bit process must hit the foreign-arch
+    // kill (nr 359 = i386 socket). The sandboxed process dies by SIGSYS
+    // (exit code 128+31 or negative); without the arch check it would just
+    // print a return code.
+    let shellcode = [
+        0xb8u8, 0x67, 0x01, 0x00, 0x00, // mov eax, 359 (i386 socket)
+        0xbb, 0x01, 0x00, 0x00, 0x00, // mov ebx, 1
+        0xcd, 0x80, // int 0x80
+        0xc3, // ret
+    ];
+    let hex: String = shellcode.iter().map(|b| format!("\\x{b:02x}")).collect();
+    let out = f.run(
+        f.plan(NetworkPolicy::Denied),
+        PROBE_PYTHON.replace(
+            "PROBE",
+            &format!(
+                "import mmap,ctypes; m=mmap.mmap(-1,4096,prot=7); \
+                 m.write(b\"{hex}\"); f=ctypes.CFUNCTYPE(None)(ctypes.addressof(ctypes.c_char.from_buffer(m))); \
+                 f(); print('SURVIVED')"
+            ),
+        ),
+    );
+    assert_probe_ran(&out, "int 0x80 probe");
+    let text = out_text(&out);
+    assert!(
+        !text.contains("SURVIVED"),
+        "foreign-arch call survived: {text}"
+    );
+    assert!(
+        !out.status.success(),
+        "expected the process to be killed: {text}"
+    );
+}
+
+#[test]
+fn x32_numbering_denied() {
+    let f = fixtures();
+    // x32 encodes nr | 0x40000000; that must hit the deny path.
+    let shellcode = [
+        0xb8u8, 0x29, 0x00, 0x00, 0x40, // mov eax, 0x40000029 (x32 socket)
+        0x48, 0x31, 0xff, // xor rdi, rdi (AF_UNSPEC)
+        0x0f, 0x05, // syscall
+        0xc3, // ret
+    ];
+    let hex: String = shellcode.iter().map(|b| format!("\\x{b:02x}")).collect();
+    let out = f.run(
+        f.plan(NetworkPolicy::Denied),
+        PROBE_PYTHON.replace(
+            "PROBE",
+            &format!(
+                "import mmap,ctypes; m=mmap.mmap(-1,4096,prot=7); \
+                 m.write(b\"{hex}\"); f=ctypes.CFUNCTYPE(ctypes.c_long)(ctypes.addressof(ctypes.c_char.from_buffer(m))); \
+                 r=f(); print('rc', r); import ctypes as c; assert r == -1, r"
+            ),
+        ),
+    );
+    assert_probe_ran(&out, "x32 probe");
+    assert!(out.status.success(), "{}", out_text(&out));
 }
 
 // ── /proc visibility ──────────────────────────────────────────────────
@@ -261,14 +405,18 @@ fn proc_visibility_bounds_other_process_reads() {
     let pid = helper.id();
     let script = format!("cat /proc/{pid}/environ");
 
-    // SelfAndFiles: the other process's environ is unreachable at the
-    // Landlock layer, whatever the kernel's ptrace policy would allow.
-    let mut strict = f.plan(NetworkPolicy::Denied);
-    strict.proc_visibility = ProcVisibility::SelfAndFiles;
-    let hidden = f.run(strict, &script);
-    assert!(!hidden.status.success(), "{}", out_text(&hidden));
+    // In BOTH visibility modes the other process's environ is unreachable:
+    // Landlock scopes ptrace-style access to the sandbox domain before the
+    // /proc file rules are consulted (and kernel ptrace policy may deny it
+    // too). This is the property that keeps harness credentials private.
+    for visibility in [ProcVisibility::WholeTree, ProcVisibility::SelfAndFiles] {
+        let mut plan = f.plan(NetworkPolicy::Denied);
+        plan.proc_visibility = visibility;
+        let out = f.run(plan, &script);
+        assert_denied_by_sandbox(&out, &format!("cross-process environ under {visibility:?}"));
+    }
 
-    // ... while the sandboxed shell's own pid tree stays readable
+    // SelfAndFiles still grants the sandboxed shell's own pid tree
     // (`$$` is the shell's pid; its status file is not ptrace-gated).
     let mut strict = f.plan(NetworkPolicy::Denied);
     strict.proc_visibility = ProcVisibility::SelfAndFiles;
@@ -281,10 +429,10 @@ fn proc_visibility_bounds_other_process_reads() {
     );
 
     // The documented strict-mode cost: a subshell forks (a bare single
-    // command is exec'd in the shell's own pid), and the spawned
-    // command's own pid is outside the granted tree, so its own
-    // /proc/self is denied. Under WholeTree the same read works — that is
-    // the compatibility the default buys.
+    // command is exec'd in the shell's own pid), and the spawned command's
+    // own pid is outside the granted tree, so its own /proc/self is denied.
+    // Under WholeTree the same read works — the compatibility the default
+    // buys.
     let mut strict = f.plan(NetworkPolicy::Denied);
     strict.proc_visibility = ProcVisibility::SelfAndFiles;
     let grandchild = f.run(strict, "(cat /proc/self/environ)");
@@ -296,14 +444,75 @@ fn proc_visibility_bounds_other_process_reads() {
         out_text(&whole_grandchild)
     );
 
-    // WholeTree: whether another same-user process's environ is readable
-    // is the kernel's ptrace policy (Yama-family restrictions deny it for
-    // non-ancestors — observed on the CI runner; permissive kernels allow
-    // it, which is the documented WholeTree gap). That read is therefore
-    // deliberately not asserted here.
-
     let mut helper = helper;
     let _ = helper.kill();
+}
+
+// ── plan validation and fail-closed behaviour ─────────────────────────
+
+#[test]
+fn home_roots_are_rejected() {
+    let f = fixtures();
+    // $HOME itself as a write root
+    let mut plan = f.plan(NetworkPolicy::Denied);
+    plan.write_roots.push(f.outside.clone());
+    let mut cmd = Command::new("bash");
+    assert!(prepare_spawn(&mut cmd, plan).is_err());
+
+    // the home directory as the working directory
+    let plan = build_plan(&f.outside, &f.env, NetworkPolicy::Denied);
+    let mut cmd = Command::new("bash");
+    assert!(prepare_spawn(&mut cmd, plan).is_err());
+}
+
+#[test]
+fn swapped_root_symlinks_fail_closed() {
+    let f = fixtures();
+    // A required root replaced by a symlink must not follow into the
+    // target: O_NOFOLLOW refuses it and the spawn fails closed.
+    let link = f.parent.path().join("swapped");
+    std::os::unix::fs::symlink(&f.outside, &link).unwrap();
+    let mut plan = f.plan(NetworkPolicy::Denied);
+    plan.write_roots[1] = link.clone(); // replace the tmpdir root
+    let mut cmd = Command::new("bash");
+    cmd.arg("-c").arg("echo pwned");
+    let result = prepare_spawn(&mut cmd, plan);
+    match result {
+        // Whether the failure surfaces at prepare or at spawn, the command
+        // must not run and must not write into the link target.
+        Err(_) => {}
+        Ok(_) => {
+            let out = cmd.output().expect("spawn");
+            assert!(!out.status.success(), "{}", out_text(&out));
+        }
+    }
+    assert!(!f.outside.join("pwned").exists());
+}
+
+#[test]
+fn fail_closed_on_bad_plan() {
+    let f = fixtures();
+    let mut plan = f.plan(NetworkPolicy::Denied);
+    // A root path with a NUL byte cannot become a rule; the spawn must fail
+    // and the side effect must not happen.
+    plan.write_roots
+        .push(PathBuf::from("/tmp/bad\0path".to_string()));
+    let mut cmd = Command::new("bash");
+    cmd.arg("-c")
+        .arg("touch should-not-exist")
+        .current_dir(&f.work);
+    cmd.env_clear();
+    match prepare_spawn(&mut cmd, plan) {
+        Err(e) => assert!(
+            e.contains("sandbox"),
+            "error should name the mechanism: {e}"
+        ),
+        Ok(_) => {
+            let out = cmd.output().expect("spawn");
+            assert!(!out.status.success(), "{}", out_text(&out));
+        }
+    }
+    assert!(!f.work.join("should-not-exist").exists());
 }
 
 // ── tool wiring ───────────────────────────────────────────────────────
@@ -324,4 +533,37 @@ async fn bash_tool_runs_sandboxed() {
     let result = tool.execute(input, &ctx).await.unwrap();
     assert!(!result.is_error, "{}", result.content);
     assert!(result.content.contains("tool-ok"), "{}", result.content);
+}
+
+#[tokio::test]
+async fn bash_tool_sandbox_catches_symlink_breakout() {
+    use rusty_tools::{Tool, ToolContext};
+
+    // A bare glob expanding to a symlink whose target leaves the workspace:
+    // the static checker does not resolve globbed names, so this command
+    // passes it — only the OS sandbox contains it. Removing the sandbox
+    // block would make this test fail (the read would succeed).
+    let f = fixtures();
+    std::fs::write(f.outside.join("secret.txt"), "secret").unwrap();
+    std::os::unix::fs::symlink(f.outside.join("secret.txt"), f.work.join("s-link.txt")).unwrap();
+
+    let ctx = ToolContext {
+        working_dir: f.work.clone(),
+        permission_mode: rusty_core::PermissionMode::Default,
+        cancel: None,
+        on_question: None,
+    };
+    let tool = rusty_tools::bash::BashTool;
+    let input = serde_json::json!({ "command": "cat s*" });
+    let result = tool.execute(input, &ctx).await.unwrap();
+    assert!(
+        result.is_error,
+        "sandbox should contain the read: {}",
+        result.content
+    );
+    assert!(
+        result.content.to_lowercase().contains("denied"),
+        "{}",
+        result.content
+    );
 }

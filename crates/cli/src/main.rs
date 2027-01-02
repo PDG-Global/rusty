@@ -486,6 +486,16 @@ async fn main() -> Result<()> {
     }
     config.verbose = args.verbose;
     config.permission_mode = args.permissions.into();
+    // The OS sandbox enforces only where a platform mechanism exists; say so
+    // on the user's screen (not just in tool results) while one is pending.
+    if config.permission_mode != PermissionMode::BypassPermissions
+        && !rusty_core::sandbox::enforcement_available()
+    {
+        eprintln!(
+            "warning: OS-level sandboxing is not active on this platform yet; \
+             commands run with the environment allowlist and static checks only."
+        );
+    }
     // Where requests go: --api-base, else the active entry, else (with no
     // entry) --preset, the legacy base or OPENAI_BASE_URL. There is no
     // built-in default, so a key never goes to a provider nobody chose.

@@ -35,9 +35,8 @@ pub async fn build_system_context(working_dir: &Path) -> String {
     ));
 
     // Git status
-    if let Ok(output) = tokio::process::Command::new("git")
+    if let Ok(output) = crate::sandbox::harness_git(working_dir)
         .args(["status", "--short"])
-        .current_dir(working_dir)
         .output()
         .await
     {
@@ -52,9 +51,8 @@ pub async fn build_system_context(working_dir: &Path) -> String {
     }
 
     // Recent commits
-    if let Ok(output) = tokio::process::Command::new("git")
+    if let Ok(output) = crate::sandbox::harness_git(working_dir)
         .args(["log", "--oneline", "-5"])
-        .current_dir(working_dir)
         .output()
         .await
     {
