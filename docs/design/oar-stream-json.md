@@ -14,6 +14,7 @@ rusty --input-format stream-json --output-format stream-json \
       --approval-mode <yolo|default> \
       [--session-id <id> | --resume <id>] \
       [--model <name>] [--system-prompt <text>] [--append-system-prompt <text>]
+      [--approval-timeout <secs>]
 ```
 
 - `--input-format` / `--output-format` take `stream-json` only. Any other
@@ -23,6 +24,10 @@ rusty --input-format stream-json --output-format stream-json \
   `--resume <id>` restores a saved session. The two are mutually exclusive.
   With neither, Rusty generates a fresh id (today's behaviour at
   `crates/cli/src/main.rs`, the `args.resume` / UUID branch).
+  Ids are validated before use: `[A-Za-z0-9_-]{1,128}` only, and anything
+  else is refused. The id becomes part of a filesystem path
+  (`RUSTY_HOME/sessions/<project_hash>/<id>…`), so `../`, separators and
+  absolute ids must never reach it.
 - `--approval-mode default` sends permission requests to the host
   (`can_use_tool`, below). `--approval-mode yolo` skips interactive
   prompts only: plan mode, protected-path rules, rule denies and the
@@ -31,13 +36,16 @@ rusty --input-format stream-json --output-format stream-json \
 - The settings and credentials directory is `RUSTY_HOME` when set, else
   `~/.rusty` (today's `Config::config_dir()`). Rusty refuses to start if
   `RUSTY_HOME` is inside the working directory or a sandbox read/write
-  root: it holds the API key and the permanent allowlist.
+  root: it holds the API key and the permanent allowlist. The check
+  compares canonicalised paths, so a symlink cannot put it inside the
+  workspace.
 
 ## Transport
 
 One JSON object per line on stdin and stdout. No other stdout output in
-this mode: no banners, no log lines, no setup wizard. Diagnostics go to
-stderr. Frames are emitted with a single `serde_json::to_string` and a
+this mode: no banners, no log lines, no setup wizard. Diagnostics,
+tracing output and panic messages go to stderr only — stdout is frames
+and nothing else, and a test asserts a panic never writes to stdout. Frames are emitted with a single `serde_json::to_string` and a
 trailing newline; because every string is JSON-escaped, tool output can
 never forge a frame or inject a newline that splits one (see Security).
 
@@ -132,25 +140,39 @@ escaping rules, shared with the TUI). `choices` is always
 The host answers with a `control_response`:
 
 ```json
-{"type":"control_response","response":{"subtype":"success","request_id":"<echoed>","response":{"behavior":"allow","updatedInput":{…}}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"<echoed>","response":{"behavior":"allow","scope":"once"}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"<echoed>","response":{"behavior":"allow","scope":"session","updatedInput":{…}}}}
 {"type":"control_response","response":{"subtype":"success","request_id":"<echoed>","response":{"behavior":"deny","message":"<optional reason>"}}}
 ```
 
-Mapping: `behavior:"allow"` with no `updatedInput` (or an echo of the
-original) → `AllowOnce`. `behavior:"allow"` with
-`"updatedInput"` plus a `"session": true` marker field → `AllowSession`.
-`behavior:"deny"` → `Deny(message or default)`. A deny with a non-empty
-`message` is also the "tell Rusty what to do instead" path: the reason
-is fed back to the agent as the next user turn's context, matching the
-terminal prompt's deny-with-reason behaviour.
+Mapping: `behavior:"allow"` → `AllowOnce` or `AllowSession` according
+to an explicit `"scope": "once" | "session"` field in the response.
+Any other scope value (including a missing one) is a deny. Scope is a
+separate field, never a marker inside the tool input.
+
+`updatedInput` must be absent or an exact echo of the request's
+`input`. Anything different is a deny: an approval covers exactly what
+was shown, and a changed input must go back through the full
+permission tier (rule, plan and protected-path checks) before it can
+run. Input editing by the host is out of v1.
+
+`behavior:"deny"` → `Deny(message or default)`. The reason is fed
+back as the tool's result (`is_error: true`, content carrying the
+reason), exactly as the terminal prompt does — a denial does not
+change the turn structure or inject a new user turn.
 
 Fail closed, always: a malformed reply, a reply with the wrong
-`request_id`, a late reply (no reply within the configured timeout),
+`request_id`, a late reply (no reply within the approval timeout),
 or a missing reply is a deny. An unknown `behavior` value is a deny.
 Nothing on stdin is parsed as an allow except a well-formed
-`control_response` matching the outstanding `request_id`. This replaces
-the interactive `PermissionCallback` implementation only in stream-json
-mode; TUI and headless modes keep their existing prompts.
+`control_response` matching the outstanding `request_id`. A
+`control_response` that matches no outstanding request (late,
+duplicate or unknown id) is dropped and logged to stderr; it is never
+held and never applied to a later request. The approval timeout
+defaults to 120 seconds, settable with `--approval-timeout <secs>`.
+This replaces the interactive `PermissionCallback` implementation only
+in stream-json mode; TUI and headless modes keep their existing
+prompts.
 
 ## Sessions
 
