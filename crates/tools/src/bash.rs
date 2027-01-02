@@ -779,6 +779,12 @@ impl Tool for BashTool {
 
         debug!("Executing bash command: {command}");
 
+        // The bare-repository guard (git_env::git_safety_env) and the
+        // process group are applied per path below: the sandboxed path
+        // clears the environment (so the guard must be re-applied after)
+        // and its pre-exec hook calls setsid() (which already gives the
+        // process group, and fails on a process-group leader — so no
+        // process_group(0) there).
         let mut cmd = Command::new("bash");
         cmd.arg("-c")
             .arg(command)
@@ -787,14 +793,6 @@ impl Tool for BashTool {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        // git never reads config from a bare repository it walks into.
-        for (key, value) in rusty_core::git_env::git_safety_env(|k| std::env::var(k).ok()) {
-            cmd.env(key, value);
-        }
-        // Own process group, so a timeout or cancel can kill the whole tree
-        // (dev servers, sleeps, pipelines), not just the top-level bash.
-        #[cfg(unix)]
-        cmd.process_group(0);
 
         // OS-level sandbox: explicit child environment plus kernel
         // enforcement where the platform has a mechanism (design:
@@ -873,7 +871,22 @@ impl Tool for BashTool {
                 }
             }
             cmd.env_clear();
-            cmd.envs(child_env);
+            cmd.envs(child_env.clone());
+            // The bare-repository guard after the clear, or the clear
+            // would drop it: git must never read config from a bare
+            // repository it walks into. The count is taken from the
+            // child's own environment — the allowlist drops the user's
+            // GIT_CONFIG_* entries, so indexing from the host's count
+            // would leave holes git refuses to read.
+            let safety = rusty_core::git_env::git_safety_env(|k| {
+                child_env
+                    .iter()
+                    .find(|(ek, _)| ek == k)
+                    .map(|(_, v)| v.to_string_lossy().into_owned())
+            });
+            for (key, value) in safety {
+                cmd.env(key, value);
+            }
             match rusty_core::sandbox::prepare_spawn(cmd.as_std_mut(), plan) {
                 Ok(rusty_core::sandbox::SandboxStatus::Enforced) => {
                     // The pre-exec hook calls setsid(): a new session and
@@ -900,9 +913,13 @@ impl Tool for BashTool {
                 }
             }
         } else {
-            // Bypass: own process group so timeout/cancel kills the tree.
+            // Bypass: own process group so timeout/cancel kills the tree,
+            // and the bare-repository guard like every other path.
             #[cfg(unix)]
             cmd.process_group(0);
+            for (key, value) in rusty_core::git_env::git_safety_env(|k| std::env::var(k).ok()) {
+                cmd.env(key, value);
+            }
         }
 
         let child = cmd
@@ -1020,8 +1037,23 @@ mod tests {
         let input = serde_json::json!({
             "command": "git config --get safe.bareRepository; git rev-parse --is-bare-repository 2>&1"
         });
-        let out = BashTool.execute(input, &ctx).await.unwrap().content;
+        let out = BashTool.execute(input.clone(), &ctx).await.unwrap().content;
         assert!(out.contains("explicit"), "{out}");
+        assert!(!out.lines().any(|l| l.trim() == "true"), "{out}");
+        // The same must hold through the sandboxed path, which builds the
+        // child environment from scratch: a guard applied before that
+        // clear would silently be dropped.
+        let ctx = ToolContext {
+            working_dir: dir.path().join("inner.git"),
+            permission_mode: rusty_core::PermissionMode::Default,
+            cancel: None,
+            on_question: None,
+        };
+        let out = BashTool.execute(input, &ctx).await.unwrap().content;
+        assert!(
+            out.contains("explicit"),
+            "sandboxed path lost the guard: {out}"
+        );
         assert!(!out.lines().any(|l| l.trim() == "true"), "{out}");
     }
 
