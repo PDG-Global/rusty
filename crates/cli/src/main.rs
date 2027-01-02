@@ -1190,6 +1190,48 @@ enum AgentTaskEvent {
     QuestionRequest(QuestionPromptMsg),
     /// Agent has finished processing a message and is ready for more input
     ReadyForInput,
+    /// The conversation after a turn, saved straight away so closing the
+    /// terminal or a crash doesn't lose it.
+    Snapshot(Vec<rusty_core::Message>),
+}
+
+/// What's needed to save the TUI session, after each turn and on exit.
+struct SessionSaver {
+    dir: PathBuf,
+    id: Arc<std::sync::RwLock<String>>,
+    model: String,
+    working_dir: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl SessionSaver {
+    /// Save the conversation under the current session id (which changes
+    /// when a session is resumed). It holds messages only: no keys, headers
+    /// or approvals, so a resumed session asks again. `cleanup` also evicts
+    /// old sessions, which reads every session file: done on exit, not after
+    /// every turn.
+    async fn save(
+        &self,
+        name: Option<String>,
+        messages: Vec<rusty_core::Message>,
+        cleanup: bool,
+    ) -> anyhow::Result<rusty_core::ConversationSession> {
+        let session = rusty_core::ConversationSession {
+            id: self.id.read().map(|s| s.clone()).unwrap_or_default(),
+            name,
+            created_at: self.created_at,
+            updated_at: chrono::Utc::now(),
+            messages,
+            model: self.model.clone(),
+            working_dir: self.working_dir.clone(),
+        };
+        if cleanup {
+            session.save(&self.dir).await?;
+        } else {
+            session.write(&self.dir).await?;
+        }
+        Ok(session)
+    }
 }
 
 /// Load a keymap from a JSON file path. Returns None on failure with a warning to stderr.
@@ -1437,6 +1479,8 @@ async fn run_tui(
                             ));
                         }
                     }
+                    // Save the conversation so far (success or error alike).
+                    let _ = event_tx.send(AgentTaskEvent::Snapshot(agent.messages().to_vec()));
                     // Emit final plan mode state after the turn completes
                     let plan_mode = agent.is_planning();
                     send_mode_events(&event_tx, &agent);
@@ -1829,6 +1873,13 @@ async fn run_tui(
         })
         .expect("failed to spawn crossterm event thread");
 
+    let saver = SessionSaver {
+        dir: sessions_dir.to_path_buf(),
+        id: session_handle.clone(),
+        model: config.model.clone(),
+        working_dir: working_dir.display().to_string(),
+        created_at: chrono::Utc::now(),
+    };
     let tui_result = tui_main_loop(
         &mut terminal,
         &mut tui_app,
@@ -1840,6 +1891,7 @@ async fn run_tui(
         tui_active.clone(),
         sessions_dir,
         keymap,
+        &saver,
     )
     .await;
 
@@ -1860,16 +1912,7 @@ async fn run_tui(
     // Wait for agent task to return messages for session save
     let messages = msg_return_rx.await.unwrap_or_default();
 
-    let session = rusty_core::ConversationSession {
-        id: session_handle.read().map(|s| s.clone()).unwrap_or_default(),
-        name: tui_app.session_name.clone(),
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
-        messages,
-        model: config.model.clone(),
-        working_dir: working_dir.display().to_string(),
-    };
-    session.save(sessions_dir).await?;
+    let session = saver.save(tui_app.session_name.clone(), messages, true).await?;
     info!("Session saved: {}", session.id);
 
     // Extract and persist session memories in the background
@@ -1996,6 +2039,7 @@ async fn tui_main_loop(
     tui_active: Arc<AtomicBool>,
     sessions_dir: &Path,
     keymap: Option<keymap_lib::KeyMap>,
+    saver: &SessionSaver,
 ) -> Result<()> {
     let mut agent_handle = Some(agent_handle);
     let mut prefix_active = false;
@@ -2293,6 +2337,13 @@ async fn tui_main_loop(
                             respond: Some(msg.respond),
                         });
                         app.needs_redraw = true;
+                    }
+                    Some(AgentTaskEvent::Snapshot(messages)) => {
+                        if !messages.is_empty() {
+                            if let Err(e) = saver.save(app.session_name.clone(), messages, false).await {
+                                tracing::warn!("Session autosave failed: {e}");
+                            }
+                        }
                     }
                     Some(AgentTaskEvent::ReadyForInput) => {
                         if let Some(input) = app.take_queued_message() {
