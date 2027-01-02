@@ -516,6 +516,16 @@ fn includeif_may_match(condition: &str, repo_paths: &[PathBuf]) -> bool {
     if pattern.contains(['*', '?', '[']) {
         return true; // glob: git's wildmatch decides, not here
     }
+    // A pattern git rewrites — anything not rooted at `/` or `~/` becomes
+    // `**/<pattern>`, and `./` is relative to the config file's directory
+    // — is not comparable against absolute repo paths here. Decide only
+    // rooted patterns; the rest are undecidable and followed.
+    if !pattern.starts_with('/') && !pattern.starts_with("~/") {
+        return true;
+    }
+    if pattern.starts_with("~/") && dirs::home_dir().is_none() {
+        return true; // home unknown: cannot root the pattern
+    }
     let pattern = expand_home(pattern.to_string(), dirs::home_dir().as_deref());
     // A trailing `/` is the "everything below" form.
     let base = pattern.to_string_lossy().trim_end_matches('/').to_string();
@@ -911,10 +921,30 @@ fn parse_commondir(contents: &str) -> Option<&str> {
 /// node would never end) of at most 1 MB (git's own gitfile cap). This
 /// runs before any write-root test, so an agent-made path can reach it:
 /// nothing about the file is taken on faith.
+///
+/// The file is judged *after* it is open, on the fd itself: a path can
+/// be swapped between a check and a later open (the agent can run a
+/// racing renamer next to the harness), so `stat`-then-`open` would
+/// decide on one file and read another. On unix the open refuses a
+/// symlink at the last component (`O_NOFOLLOW`) and cannot block on a
+/// fifo (`O_NONBLOCK`); `O_CLOEXEC` keeps the fd out of any sandboxed
+/// child. `fstat` then confirms the opened file is a regular file of at
+/// most the cap, and the read goes through that same fd.
 fn read_small_file(path: &Path) -> Option<String> {
     use std::io::Read;
     const MAX: u64 = 1024 * 1024;
-    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
@@ -922,11 +952,10 @@ fn read_small_file(path: &Path) -> Option<String> {
         return None;
     }
     let mut text = String::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(MAX + 1)
-        .read_to_string(&mut text)
-        .ok()?;
+    file.take(MAX + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > MAX {
+        return None; // grew past the cap under the read
+    }
     Some(text)
 }
 
@@ -1974,23 +2003,27 @@ mod tests {
         let theirs = home.join("theirs.conf");
         let globbed = home.join("globbed.conf");
         let branchy = home.join("branchy.conf");
+        let relative = home.join("relative.conf");
         std::fs::write(&mine, "[user]\n\tname = me\n").unwrap();
         std::fs::write(&theirs, "[user]\n\tname = them\n").unwrap();
         std::fs::write(&globbed, "[user]\n\tname = glob\n").unwrap();
         std::fs::write(&branchy, "[user]\n\tname = branch\n").unwrap();
+        std::fs::write(&relative, "[user]\n\tname = rel\n").unwrap();
         std::fs::write(
             &global,
             format!(
                 "[includeIf \"gitdir:{}\"]\n\tpath = {}\n\
                  [includeIf \"gitdir:/opt/nowhere/\"]\n\tpath = {}\n\
                  [includeIf \"gitdir:{}/**\"]\n\tpath = {}\n\
-                 [includeIf \"onbranch:main\"]\n\tpath = {}\n",
+                 [includeIf \"onbranch:main\"]\n\tpath = {}\n\
+                 [includeIf \"gitdir:proj/\"]\n\tpath = {}\n",
                 repo.display(),
                 mine.display(),
                 theirs.display(),
                 home.display(),
                 globbed.display(),
                 branchy.display(),
+                relative.display(),
             ),
         )
         .unwrap();
@@ -2010,6 +2043,11 @@ mod tests {
         assert!(
             has(&branchy),
             "non-gitdir condition is undecidable: {:?}",
+            chain
+        );
+        assert!(
+            has(&relative),
+            "relative gitdir pattern is undecidable (git reads it as **/proj/): {:?}",
             chain
         );
     }
@@ -2050,6 +2088,40 @@ mod tests {
         std::fs::write(&b, format!("[include]\n\tpath = {}\n", a.display())).unwrap();
         let chain = config_include_chain(&[a], &[], &[]);
         assert!(chain.len() <= 16, "{:?}", chain);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_small_file_judges_the_opened_file_not_the_path() {
+        // The gate's reads must not follow a symlink, must not block on a
+        // fifo (a racing renamer can swap the name between a check and
+        // the open), and must read through the fd they judged.
+        let tmp = tempfile::tempdir().unwrap();
+        let regular = tmp.path().join("reg");
+        std::fs::write(&regular, "hello").unwrap();
+        assert_eq!(read_small_file(&regular).as_deref(), Some("hello"));
+
+        // a symlink to a regular file is refused at the open
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        assert_eq!(read_small_file(&link), None);
+
+        // a fifo does not block: O_NONBLOCK opens it, fstat refuses it
+        let fifo = tmp.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+        let start = std::time::Instant::now();
+        assert_eq!(read_small_file(&fifo), None);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "fifo read must not block"
+        );
+
+        // the 1 MB cap holds on the fd, not on a prior stat
+        let big = tmp.path().join("big");
+        std::fs::write(&big, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        assert_eq!(read_small_file(&big), None);
     }
 
     #[test]
