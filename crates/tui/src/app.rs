@@ -1102,6 +1102,21 @@ impl AutocompleteState {
     }
 }
 
+impl AppState {
+    /// If the slash-command menu is open, replace the input with the highlighted
+    /// command and close the menu. Called before submitting on Enter, so Enter
+    /// runs what is highlighted rather than the partial text typed so far.
+    pub fn accept_autocomplete(&mut self) {
+        if let Some(ac) = self.autocomplete.take() {
+            if !ac.matches.is_empty() {
+                self.input = ac.selected_command().to_string();
+                self.cursor_pos = self.input.len();
+            }
+            self.needs_redraw = true;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolStatus {
     Running,
@@ -2783,6 +2798,24 @@ fn extract_tool_detail(name: &str, arguments: &str) -> String {
 }
 
 /// Generate a clean one-line summary for tool output, like Claude Code does.
+/// "1 line" / "N lines".
+pub fn lines_label(n: usize) -> String {
+    if n == 1 {
+        "1 line".to_string()
+    } else {
+        format!("{n} lines")
+    }
+}
+
+/// First line worth showing in a one-line summary: skips blank lines and the
+/// bare "STDERR:" label the bash tool puts above captured stderr.
+fn first_meaningful_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && *l != "STDERR:")
+        .unwrap_or("")
+}
+
 fn tool_output_summary(name: &str, output: &str, is_error: bool) -> String {
     let trimmed = output.trim();
     if trimmed.is_empty() {
@@ -2791,8 +2824,7 @@ fn tool_output_summary(name: &str, output: &str, is_error: bool) -> String {
 
     // For errors, show the actual error message (truncated) instead of generic summaries
     if is_error {
-        let first_line = trimmed.lines().next().unwrap_or("");
-        let clean = first_line.trim();
+        let clean = first_meaningful_line(trimmed);
         if clean.chars().count() > 80 {
             return format!("{}...", clean.chars().take(80).collect::<String>());
         } else if !clean.is_empty() {
@@ -2803,11 +2835,9 @@ fn tool_output_summary(name: &str, output: &str, is_error: bool) -> String {
     let line_count = trimmed.lines().count();
 
     match name {
-        "file_read" => {
-            format!("{line_count} lines")
-        }
+        "file_read" => lines_label(line_count),
         "file_write" => {
-            format!("{line_count} lines written")
+            format!("{} written", lines_label(line_count))
         }
         "file_edit" => {
             // Count added/removed lines from diff output
@@ -2816,17 +2846,16 @@ fn tool_output_summary(name: &str, output: &str, is_error: bool) -> String {
             if added > 0 || removed > 0 {
                 format!("+{added} -{removed} lines")
             } else {
-                format!("{line_count} lines")
+                lines_label(line_count)
             }
         }
         "bash" => {
             // Show first non-empty line, truncated
-            let first = trimmed.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-            let clean = first.trim();
+            let clean = first_meaningful_line(trimmed);
             if clean.chars().count() > 60 {
                 format!("{}...", clean.chars().take(60).collect::<String>())
             } else if clean.is_empty() {
-                format!("{line_count} lines")
+                lines_label(line_count)
             } else {
                 clean.to_string()
             }
@@ -2838,7 +2867,7 @@ fn tool_output_summary(name: &str, output: &str, is_error: bool) -> String {
                     return first.to_string();
                 }
             }
-            format!("{line_count} lines")
+            lines_label(line_count)
         }
         "grep" => {
             // "N matches"
@@ -2858,16 +2887,16 @@ fn tool_output_summary(name: &str, output: &str, is_error: bool) -> String {
                     }
                 }
             }
-            format!("{line_count} lines")
+            lines_label(line_count)
         }
         "agent" => {
-            format!("{line_count} lines")
+            lines_label(line_count)
         }
         "web_fetch" => {
-            format!("{line_count} lines")
+            lines_label(line_count)
         }
         _ => {
-            format!("{line_count} lines")
+            lines_label(line_count)
         }
     }
 }
@@ -2962,6 +2991,75 @@ mod tests {
             let mut ac = AutocompleteState::compute("/").unwrap();
             ac.selected = 2;
             assert_eq!(ac.selected_command(), ac.matches[2].0);
+        }
+    }
+
+    mod accept_autocomplete {
+        use super::*;
+
+        #[test]
+        fn enter_takes_the_highlighted_command() {
+            let mut s = AppState::default();
+            s.input = "/he".to_string();
+            s.cursor_pos = 3;
+            s.autocomplete = AutocompleteState::compute("/he");
+            let expected = s.autocomplete.as_ref().unwrap().selected_command().to_string();
+            s.accept_autocomplete();
+            assert_eq!(s.input, expected);
+            assert_eq!(s.input, "/help");
+            assert_eq!(s.cursor_pos, s.input.len());
+            assert!(s.autocomplete.is_none());
+        }
+
+        #[test]
+        fn follows_arrow_key_selection() {
+            let mut s = AppState::default();
+            s.input = "/".to_string();
+            let mut ac = AutocompleteState::compute("/").unwrap();
+            ac.selected = 2;
+            let expected = ac.matches[2].0.clone();
+            s.autocomplete = Some(ac);
+            s.accept_autocomplete();
+            assert_eq!(s.input, expected);
+        }
+
+        #[test]
+        fn no_menu_leaves_input_alone() {
+            let mut s = AppState::default();
+            s.input = "/model foo".to_string();
+            s.accept_autocomplete();
+            assert_eq!(s.input, "/model foo");
+        }
+    }
+
+    mod summaries {
+        use super::*;
+
+        #[test]
+        fn lines_label_singular_and_plural() {
+            assert_eq!(lines_label(0), "0 lines");
+            assert_eq!(lines_label(1), "1 line");
+            assert_eq!(lines_label(8), "8 lines");
+        }
+
+        #[test]
+        fn failed_bash_summary_skips_stderr_label() {
+            let out = "STDERR:\nerror[E0599]: no variant named `Empty`\n(exit code: 101)";
+            assert_eq!(
+                tool_output_summary("bash", out, true),
+                "error[E0599]: no variant named `Empty`"
+            );
+        }
+
+        #[test]
+        fn bash_summary_skips_stderr_label_on_success() {
+            let out = "STDERR:\n   Compiling parse v0.1.0";
+            assert_eq!(tool_output_summary("bash", out, false), "Compiling parse v0.1.0");
+        }
+
+        #[test]
+        fn one_line_read_is_singular() {
+            assert_eq!(tool_output_summary("file_read", "fn main() {}", false), "1 line");
         }
     }
 

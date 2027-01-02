@@ -804,6 +804,10 @@ impl Agent {
         // turns in a row.
         let mut plan_mode_blocked_this_turn = false;
         let mut consecutive_plan_blocks: u32 = 0;
+        // Set when a turn ended with text and no tool calls (e.g. before a
+        // continuation nudge). The next turn's text then starts a new paragraph
+        // on screen instead of running on from the previous sentence.
+        let mut break_before_next_text = false;
 
         for turn in 0..self.max_turns {
             // Reset per-turn deduplication tracking.
@@ -1090,8 +1094,12 @@ impl Agent {
                             StreamEvent::TextDelta(text) => {
                                 assistant_text.push_str(&text);
                                 if let Some(cb) = on_text {
+                                    if break_before_next_text {
+                                        cb("\n\n");
+                                    }
                                     cb(&text);
                                 }
+                                break_before_next_text = false;
                             }
                             StreamEvent::ThinkingDelta(thinking) => {
                                 if let Some(cb) = on_thinking {
@@ -1153,6 +1161,12 @@ impl Agent {
                     }
                 }
             };
+
+            // A truncated turn (max_tokens) is continued mid-sentence, so no break.
+            if !assistant_text.is_empty() {
+                break_before_next_text =
+                    tool_calls.is_empty() && stop_reason.as_deref() != Some("max_tokens");
+            }
 
             let turn_duration = turn_start.elapsed();
             let streaming_time = first_event_time.map(|t| t.elapsed());
