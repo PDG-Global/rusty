@@ -231,6 +231,13 @@ pub fn classify_bash_command(command: &str) -> BashClassification {
         return BashClassification::Write;
     }
 
+    // Shell syntax that defeats static path analysis (globs, escapes,
+    // comments, parameter expansion, `..` traversal) is never read-only:
+    // these commands prompt instead of auto-running.
+    if contains_risky_syntax(trimmed) {
+        return BashClassification::Write;
+    }
+
     // Split on shell operators: &&, ||, |, ;
     let parts = split_shell_operators(trimmed);
 
@@ -249,6 +256,26 @@ pub fn classify_bash_command(command: &str) -> BashClassification {
     }
 
     result
+}
+
+/// Detect shell syntax that defeats static path analysis: glob characters,
+/// backslash escapes, comments, parameter/command expansion and `..`
+/// traversal. Commands carrying these are not read-only (they prompt).
+fn contains_risky_syntax(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b'\\' => return true,
+            b'\'' if !in_double_quote => in_single_quote = !in_single_quote,
+            b'"' if !in_single_quote => in_double_quote = !in_double_quote,
+            b'*' | b'?' | b'[' | b'#' | b'$' | b'`' if !in_single_quote => return true,
+            b'.' if !in_single_quote && bytes.get(i + 1) == Some(&b'.') => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Detect shell redirect operators (> file, >>file, 2>file, etc.)
@@ -274,7 +301,7 @@ fn contains_redirect(cmd: &str) -> bool {
                     matches!(
                         bytes[i - 1],
                         b' ' | b'\t' | b'\n' | b'0'
-                            ..=b'9' | b'&' | b'>' | b'|' | b';' | b'(' | b'{'
+                            ..=b'9' | b'&' | b'>' | b'|' | b';' | b'(' | b'{' | b'<'
                     )
                 };
                 if prev_ok {
@@ -818,5 +845,31 @@ mod tests {
         assert!(!is_protected_path("src/main.rs"));
         assert!(!is_protected_path("README.md"));
         assert!(!is_protected_path("Cargo.toml"));
+    }
+
+    #[test]
+    fn classify_shell_syntax_is_not_read_only() {
+        // syntax that defeats static path analysis prompts instead of
+        // auto-running (PR #21 round-2 structural fix)
+        for c in [
+            "cat ../secret.txt",
+            "ls *.rs",
+            "grep -r X .?",
+            "echo $HOME",
+            "echo `date`",
+            "cat a\\b",
+            "ls # comment",
+            "cat <>file",
+        ] {
+            assert_ne!(
+                classify_bash_command(c),
+                BashClassification::ReadOnly,
+                "should not be read-only: {c}"
+            );
+        }
+        // plain commands stay read-only
+        for c in ["ls -la", "cat foo.txt", "git status"] {
+            assert_eq!(classify_bash_command(c), BashClassification::ReadOnly);
+        }
     }
 }
