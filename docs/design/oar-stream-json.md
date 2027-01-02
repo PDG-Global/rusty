@@ -87,8 +87,8 @@ the generated one) and a fresh `uuid` per frame.
 |---|---|
 | `system` / `subtype: "init"` | First frame of every turn: `session_id`, `cwd`, resolved `model`, `tools` (names of tools in effect). Also emitted once at startup after `initialize` succeeds. |
 | `assistant` | A message in progress. `content` blocks: `{"type":"text","text":"…"}` for deltas, `{"type":"thinking","thinking":"…"}` when thinking is shown, `{"type":"tool_use","id":…,"name":…,"input":{…}}` when a tool call completes. Partial tool-call input is accumulated from `ToolCallDelta` and emitted only as the completed block. |
-| `user` | Tool results: `content` blocks `{"type":"tool_result","tool_use_id":…,"content":"…","is_error":bool}`. Rusty's `ToolStatus` maps `Success`→`is_error:false`, `Error`/`Cancelled`→`is_error:true`. |
-| `result` | End of a turn. `subtype` is `"success"` when the agent finished normally, `"error"` when the turn failed or was aborted; `is_error` mirrors that. Carries `usage` (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, taken from the provider's `UsageInfo`), `duration_ms`, and `num_turns` (agent loop iterations). A `max_tokens` truncation is a normal result with `stop_reason: "max_tokens"` and auto-continuation already applied by the loop; it is not an error. |
+| `user` | Tool results: `content` blocks `{"type":"tool_result","tool_use_id":…,"content":"…","is_error":bool}`. Rusty's `ToolStatus` (Running/Success/Error in the TUI; Running/Done/Error in the agent loop) maps `Success`/`Done`→`is_error:false`, `Error`→`is_error:true`. Cancellation is `RustyError::Cancelled` (`crates/core/src/error.rs`), which surfaces as an error result — there is no `Cancelled` variant. |
+| `result` | End of a turn. `subtype` is `"success"` when the agent finished normally, `"error"` when the turn failed or was aborted; `is_error` mirrors that. Carries `usage` (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`) — provenance: the normalized `UsageInfo` (`crates/core/src/types.rs`) carries only `input_tokens`, `output_tokens` and `cached_tokens`, so `cache_read_input_tokens := cached_tokens` and `cache_creation_input_tokens` has no Rusty counterpart in v1 (always 0); the read/create split exists only in the Anthropic provider's raw struct and is summed into `cached_tokens` during normalization. Also `duration_ms` and `num_turns` (agent loop iterations). A `max_tokens` truncation is a normal result with `stop_reason: "max_tokens"` and auto-continuation already applied by the loop; it is not an error. |
 | `control_response` | Answer to a host control request (`initialize`, `interrupt`). `interrupt` aborts the active turn; the turn then ends with a `result` (`subtype:"error"`, `is_error:true`, `stop_reason:"interrupted"`). |
 | `control_request` | Rusty asking the host a question (`can_use_tool`, below). |
 
@@ -132,9 +132,12 @@ terminal prompt:
 on allow). `description` carries the raw command string exactly as it
 will run, with no truncation. `display_text` is the same content with
 control and invisible characters escaped visibly. Hosts show
-`display_text`, never `description`. `title` and `choice_labels` come
-from the same `permission_options()` source the terminal prompt uses,
-so the wording stays in sync between modes. `choices` varies per
+`display_text`, never `description`. `choice_labels` come from
+`permission_options()`, the same source the terminal prompt uses,
+so the wording stays in sync between modes. The `title` is hardcoded
+in the terminal render today, not returned by `permission_options()`;
+when the helpers move to core (see below), source the title from a
+shared constant as well. `choices` varies per
 request, as the terminal does: commands Rusty cannot key exactly
 (`;`, `|`, `&&`, `$( )`, redirects) offer only
 `["allow_once","deny"]`; a `scope: "session"` answer to a request that
