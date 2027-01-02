@@ -545,6 +545,11 @@ fn classify_sed(args: &[&str]) -> BashClassification {
         let a = args[i];
         let a_unq = a.trim_matches(|c| c == '\'' || c == '"');
         if a == "--" {
+            // Everything after is an operand; the first one is the script
+            // unless -e / --expression gave one.
+            if positional.is_none() {
+                positional = args.get(i + 1).copied();
+            }
             break;
         } else if let Some(long) = a.strip_prefix("--") {
             let name = long.split('=').next().unwrap_or(long);
@@ -1351,6 +1356,7 @@ mod tests {
                 "sed -n '/start/,/end/{p}' f",
                 "sed 'y/abc/xyz/' f",
                 "sed -l 5 p f",
+                "sed -- 1p f",
             ],
             BashClassification::ReadOnly,
         );
@@ -1374,6 +1380,10 @@ mod tests {
                 "sed --line-length 5 e f",
                 "sed 'r other.txt' f",
                 "sed -e p -e 'e touch x' f",
+                "sed -- 'e touch x' f",
+                "sed -n -- 'e touch x' f",
+                "sed -- s/a/b/w f",
+                "sed -- 's/a/b/w out' f",
             ],
             BashClassification::Write,
         );
