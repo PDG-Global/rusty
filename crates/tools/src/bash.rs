@@ -726,6 +726,11 @@ fn check_bash_paths(command: &str, working_dir: &Path) -> Result<(), RustyError>
     Ok(())
 }
 
+/// One-time notice flag: the pending-platform sandbox warning is appended to
+/// the first sandboxed result only, never to every command.
+static PENDING_SANDBOX_NOTIFIED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub struct BashTool;
 
 #[async_trait]
@@ -774,6 +779,12 @@ impl Tool for BashTool {
 
         debug!("Executing bash command: {command}");
 
+        // The bare-repository guard (git_env::git_safety_env) and the
+        // process group are applied per path below: the sandboxed path
+        // clears the environment (so the guard must be re-applied after)
+        // and its pre-exec hook calls setsid() (which already gives the
+        // process group, and fails on a process-group leader — so no
+        // process_group(0) there).
         let mut cmd = Command::new("bash");
         cmd.arg("-c")
             .arg(command)
@@ -782,14 +793,134 @@ impl Tool for BashTool {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        // git never reads config from a bare repository it walks into.
-        for (key, value) in rusty_core::git_env::git_safety_env(|k| std::env::var(k).ok()) {
-            cmd.env(key, value);
+
+        // OS-level sandbox: explicit child environment plus kernel
+        // enforcement where the platform has a mechanism (design:
+        // docs/design/os-sandboxing.md). Bypass mode opts out entirely.
+        // Fail-closed: if the sandbox cannot be applied, the command does
+        // not run. Network is denied until the opt-in setting is wired.
+        let mut sandbox_note: Option<&'static str> = None;
+        // Held until the command has finished: the private temp root must
+        // outlive the child but must not outlive the call.
+        let mut _temp_guard: Option<tempfile::TempDir> = None;
+        if ctx.permission_mode != rusty_core::PermissionMode::BypassPermissions {
+            let canon = ctx.working_dir.canonicalize().map_err(|e| {
+                rusty_core::RustyError::Tool(format!(
+                    "Sandbox: cannot resolve working directory {}: {e}",
+                    ctx.working_dir.display()
+                ))
+            })?;
+            let mut host_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+                std::env::vars_os().collect();
+            // A private temp root per command: a shared /tmp is an IPC
+            // surface the sandbox should not hand out, and the host's
+            // TMPDIR is not the command's to own either — only this
+            // directory is granted. A random 0700 directory, removed when
+            // the command finishes. When the host names a TMPDIR, the
+            // private root is created inside it (the user's chosen
+            // filesystem); nothing ever grants the host directory itself.
+            let host_tmpdir = host_env
+                .iter()
+                .find(|(k, _)| k == "TMPDIR")
+                .map(|(_, v)| std::path::PathBuf::from(v));
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("rusty-sb-");
+            let tmp = match &host_tmpdir {
+                Some(base) => builder.tempdir_in(base),
+                None => builder.tempdir(),
+            }
+            .map_err(|e| {
+                rusty_core::RustyError::Tool(format!(
+                    "Sandbox: cannot create the private temp root: {e}"
+                ))
+            })?;
+            host_env.retain(|(k, _)| k != "TMPDIR");
+            host_env.push((
+                std::ffi::OsString::from("TMPDIR"),
+                tmp.path().to_path_buf().into_os_string(),
+            ));
+            _temp_guard = Some(tmp);
+            let plan = rusty_core::sandbox::build_plan(
+                &canon,
+                &host_env,
+                rusty_core::sandbox::NetworkPolicy::Denied,
+            );
+            // Git identity is passed explicitly: the config files that hold
+            // it are not readable inside the sandbox. Host-set values win,
+            // and the name and email are taken as a pair per role: a host
+            // author name is never completed with the config's email (or
+            // vice versa) — a half-and-half identity is worse than none.
+            let mut child_env = plan.child_env.clone();
+            if let Some((name, email)) = rusty_core::sandbox::git_identity(&canon).await {
+                let has = |env: &[(std::ffi::OsString, std::ffi::OsString)], k: &str| {
+                    env.iter().any(|(ek, _)| ek == k)
+                };
+                let author_taken =
+                    has(&child_env, "GIT_AUTHOR_NAME") || has(&child_env, "GIT_AUTHOR_EMAIL");
+                let committer_taken =
+                    has(&child_env, "GIT_COMMITTER_NAME") || has(&child_env, "GIT_COMMITTER_EMAIL");
+                for (k, v, taken) in [
+                    ("GIT_AUTHOR_NAME", &name, author_taken),
+                    ("GIT_COMMITTER_NAME", &name, committer_taken),
+                    ("GIT_AUTHOR_EMAIL", &email, author_taken),
+                    ("GIT_COMMITTER_EMAIL", &email, committer_taken),
+                ] {
+                    if !taken {
+                        child_env.push((std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
+                    }
+                }
+            }
+            cmd.env_clear();
+            cmd.envs(child_env.clone());
+            // The bare-repository guard after the clear, or the clear
+            // would drop it: git must never read config from a bare
+            // repository it walks into. The count is taken from the
+            // child's own environment — the allowlist drops the user's
+            // GIT_CONFIG_* entries, so indexing from the host's count
+            // would leave holes git refuses to read.
+            let safety = rusty_core::git_env::git_safety_env(|k| {
+                child_env
+                    .iter()
+                    .find(|(ek, _)| ek == k)
+                    .map(|(_, v)| v.to_string_lossy().into_owned())
+            });
+            for (key, value) in safety {
+                cmd.env(key, value);
+            }
+            match rusty_core::sandbox::prepare_spawn(cmd.as_std_mut(), plan) {
+                Ok(rusty_core::sandbox::SandboxStatus::Enforced) => {
+                    // The pre-exec hook calls setsid(): a new session and
+                    // process group, so a timeout or cancel kill still
+                    // reaches the whole tree via the process group.
+                }
+                Ok(rusty_core::sandbox::SandboxStatus::PendingPlatform) => {
+                    // Own process group, so a timeout or cancel can kill the
+                    // whole tree (dev servers, sleeps, pipelines).
+                    #[cfg(unix)]
+                    cmd.process_group(0);
+                    if !PENDING_SANDBOX_NOTIFIED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        sandbox_note = Some(
+                            "sandbox: OS-level sandboxing is not active on this platform yet; \
+                             this command ran with the environment allowlist and static path \
+                             checks only",
+                        );
+                    }
+                }
+                Err(e) => {
+                    return Err(rusty_core::RustyError::Tool(format!(
+                        "Command not executed (sandbox setup failed): {e}"
+                    )))
+                }
+            }
+        } else {
+            // Bypass: own process group so timeout/cancel kills the tree,
+            // and the bare-repository guard like every other path.
+            #[cfg(unix)]
+            cmd.process_group(0);
+            for (key, value) in rusty_core::git_env::git_safety_env(|k| std::env::var(k).ok()) {
+                cmd.env(key, value);
+            }
         }
-        // Own process group, so a timeout or cancel can kill the whole tree
-        // (dev servers, sleeps, pipelines), not just the top-level bash.
-        #[cfg(unix)]
-        cmd.process_group(0);
 
         let child = cmd
             .spawn()
@@ -842,6 +973,9 @@ impl Tool for BashTool {
 
         if exit_code != 0 {
             result.push_str(&format!("\n(exit code: {exit_code})"));
+        }
+        if let Some(note) = sandbox_note {
+            result.push_str(&format!("\n[{note}]"));
         }
 
         Ok(ToolResult {
@@ -903,8 +1037,23 @@ mod tests {
         let input = serde_json::json!({
             "command": "git config --get safe.bareRepository; git rev-parse --is-bare-repository 2>&1"
         });
-        let out = BashTool.execute(input, &ctx).await.unwrap().content;
+        let out = BashTool.execute(input.clone(), &ctx).await.unwrap().content;
         assert!(out.contains("explicit"), "{out}");
+        assert!(!out.lines().any(|l| l.trim() == "true"), "{out}");
+        // The same must hold through the sandboxed path, which builds the
+        // child environment from scratch: a guard applied before that
+        // clear would silently be dropped.
+        let ctx = ToolContext {
+            working_dir: dir.path().join("inner.git"),
+            permission_mode: rusty_core::PermissionMode::Default,
+            cancel: None,
+            on_question: None,
+        };
+        let out = BashTool.execute(input, &ctx).await.unwrap().content;
+        assert!(
+            out.contains("explicit"),
+            "sandboxed path lost the guard: {out}"
+        );
         assert!(!out.lines().any(|l| l.trim() == "true"), "{out}");
     }
 

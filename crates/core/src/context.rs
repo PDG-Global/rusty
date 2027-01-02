@@ -34,12 +34,13 @@ pub async fn build_system_context(working_dir: &Path) -> String {
         working_dir.display()
     ));
 
-    // Git status
-    if let Ok(output) = tokio::process::Command::new("git")
-        .args(["status", "--short"])
-        .current_dir(working_dir)
-        .output()
-        .await
+    // Git status. Submodules are ignored: an agent-built `.git` at a
+    // submodule path would be a second config the harness did not pin.
+    if let Some(output) = crate::sandbox::harness_git_output(
+        working_dir,
+        &["status", "--short", "--ignore-submodules=all"],
+    )
+    .await
     {
         if output.status.success() {
             let status = String::from_utf8_lossy(&output.stdout);
@@ -52,11 +53,8 @@ pub async fn build_system_context(working_dir: &Path) -> String {
     }
 
     // Recent commits
-    if let Ok(output) = tokio::process::Command::new("git")
-        .args(["log", "--oneline", "-5"])
-        .current_dir(working_dir)
-        .output()
-        .await
+    if let Some(output) =
+        crate::sandbox::harness_git_output(working_dir, &["log", "--oneline", "-5"]).await
     {
         if output.status.success() {
             let log = String::from_utf8_lossy(&output.stdout);

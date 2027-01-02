@@ -256,12 +256,7 @@ impl ProjectMemory {
 
 /// Find the git root for the given directory.
 pub async fn find_git_root(dir: &Path) -> Option<PathBuf> {
-    let output = tokio::process::Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(dir)
-        .output()
-        .await
-        .ok()?;
+    let output = crate::sandbox::harness_git_output(dir, &["rev-parse", "--show-toplevel"]).await?;
 
     if output.status.success() {
         let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
