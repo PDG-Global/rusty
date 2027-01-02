@@ -1707,15 +1707,9 @@ async fn run_tui(
                                 seed_default_models(&mut s);
                                 if let Some(idx) = s.models.iter().position(|m| m.name == old_name) {
                                     s.models[idx] = entry.clone();
-                                    if old_name != entry.name {
-                                        // A rename keeps the entry's key and, if it's in use, the active model.
-                                        if let Some(key) = s.api_keys.remove(&old_name) {
-                                            s.api_keys.insert(entry.name.clone(), key);
-                                        }
-                                        if s.active_model == old_name {
-                                            s.active_model = entry.name.clone();
-                                        }
-                                    }
+                                    // A rename keeps the entry's key (saved or in the
+                                    // keyring) and, if it's in use, the active model.
+                                    s.rename_entry_keys(&old_name, &entry.name);
                                     let _ = s.save().await;
                                     let _ = event_tx.send(AgentTaskEvent::Event(
                                         rusty_tui::app::AgentEvent::ResponseComplete(format!("Model '{}' updated.", entry.name)),

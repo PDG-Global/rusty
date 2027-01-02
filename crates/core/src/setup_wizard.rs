@@ -638,6 +638,11 @@ pub async fn run_setup_wizard() -> Result<bool, RustyError> {
     }
 
     settings.credential_store = actual_store;
+    // The keyring holds one key: record which entry it's for, so it never
+    // goes to another provider's entry.
+    if actual_store == CredentialStore::Keyring && api_key_value.is_some() {
+        settings.keyring_entry = Some(preset.entry_name.to_string());
+    }
 
     if let Some(parent) = path.parent() {
         crate::config::ensure_restricted_dir(parent)
