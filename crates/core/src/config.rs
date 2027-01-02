@@ -519,6 +519,10 @@ pub struct Settings {
     /// Where API credentials are stored (keyring or settings file).
     #[serde(default)]
     pub credential_store: CredentialStore,
+    /// The entry the OS keyring's key was saved for. The keyring holds a
+    /// single key, and it only goes to this entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring_entry: Option<String>,
     /// What `fixup()` changed on load that the user should hear about, such
     /// as an entry moved to a different host. Never saved.
     #[serde(skip)]
@@ -539,6 +543,7 @@ impl Default for Settings {
             permissions: HashMap::new(),
             allowed_tools: Vec::new(),
             credential_store: CredentialStore::default(),
+            keyring_entry: None,
             notices: Vec::new(),
         }
     }
@@ -586,6 +591,10 @@ fn url_host(base: &str) -> &str {
     rest.rsplit_once('@').map_or(rest, |(_, h)| h)
 }
 
+/// The entry `migrate()` makes from legacy flat settings; the legacy flat
+/// `api_key` belongs to it.
+pub const LEGACY_ENTRY: &str = "default";
+
 impl Settings {
     pub async fn load() -> anyhow::Result<Self> {
         let path = Config::settings_path();
@@ -597,9 +606,10 @@ impl Settings {
         };
         settings.migrate();
         settings.fixup();
+        let pinned = settings.pin_keyring_entry();
         // A move to another host is written back, so it's reported once
         // rather than on every start.
-        if !settings.notices.is_empty() && path.exists() {
+        if (pinned || !settings.notices.is_empty()) && path.exists() {
             let _ = settings.save().await;
         }
         Ok(settings)
@@ -622,7 +632,7 @@ impl Settings {
 
         let entry = ModelEntry {
             group: String::new(), // legacy entries are ungrouped
-            name: "default".to_string(),
+            name: LEGACY_ENTRY.to_string(),
             provider: ProviderType::OpenAI,
             api_base,
             model: model_name,
@@ -635,11 +645,11 @@ impl Settings {
             fast_model: None,
         };
         self.models.push(entry);
-        self.active_model = "default".to_string();
+        self.active_model = LEGACY_ENTRY.to_string();
 
         // Migrate the API key into per-model storage
         if let Some(key) = self.api_key.clone() {
-            self.api_keys.insert("default".to_string(), key);
+            self.api_keys.insert(LEGACY_ENTRY.to_string(), key);
         }
     }
 
@@ -791,23 +801,58 @@ impl Settings {
         self.saved_key_for(name)
     }
 
-    /// The key saved for the entry called `name`: its `api_keys` entry, or
-    /// for the active entry the OS keyring or legacy flat key (which were
-    /// saved for it). Never a key saved for another entry.
+    /// The key saved for the entry called `name`: its `api_keys` entry, the
+    /// OS keyring's key if it was saved for this entry, or the legacy flat
+    /// key for the `default` entry that was migrated from it. Never a key
+    /// saved for another entry, whichever entry is active.
     pub fn saved_key_for(&self, name: &str) -> Option<String> {
         if let Some(key) = self.api_keys.get(name).filter(|k| !k.is_empty()) {
             return Some(key.clone());
         }
-        if name != self.active_model {
-            return None;
-        }
         #[cfg(feature = "os-keyring")]
-        if self.credential_store == CredentialStore::Keyring {
+        if self.credential_store == CredentialStore::Keyring
+            && self.keyring_entry.as_deref() == Some(name)
+        {
             if let Some(key) = crate::credentials::CredentialManager::get_from_keyring() {
                 return Some(key);
             }
         }
-        self.api_key.clone().filter(|k| !k.is_empty())
+        if name == LEGACY_ENTRY {
+            return self.api_key.clone().filter(|k| !k.is_empty());
+        }
+        None
+    }
+
+    /// Record which entry the keyring's key belongs to, for settings saved
+    /// before that was written down. The wizard made the entry it saved the
+    /// key for active, so the active entry is the best record there is.
+    /// Returns `true` if it changed anything (so `load()` saves it once).
+    pub fn pin_keyring_entry(&mut self) -> bool {
+        if self.credential_store != CredentialStore::Keyring
+            || self.keyring_entry.is_some()
+            || self.active_model.is_empty()
+        {
+            return false;
+        }
+        self.keyring_entry = Some(self.active_model.clone());
+        true
+    }
+
+    /// After an entry is renamed, its saved key, the keyring's record and
+    /// the active model follow it.
+    pub fn rename_entry_keys(&mut self, old: &str, new: &str) {
+        if old == new {
+            return;
+        }
+        if let Some(key) = self.api_keys.remove(old) {
+            self.api_keys.insert(new.to_string(), key);
+        }
+        if self.keyring_entry.as_deref() == Some(old) {
+            self.keyring_entry = Some(new.to_string());
+        }
+        if self.active_model == old {
+            self.active_model = new.to_string();
+        }
     }
 
     /// A key saved for any entry on the same origin (scheme, host and port)
@@ -850,6 +895,9 @@ impl Settings {
         let before = self.models.len();
         self.models.retain(|m| m.name != name);
         self.api_keys.remove(name);
+        if self.keyring_entry.as_deref() == Some(name) {
+            self.keyring_entry = None;
+        }
         self.models.len() < before
     }
 
@@ -1510,6 +1558,69 @@ mod tests {
         );
         assert_eq!(settings.saved_key_for_origin("http://other.example/v1"), None);
         assert_eq!(settings.saved_key_for_origin("https://api.openai.com/v1"), None);
+    }
+
+    #[test]
+    fn the_legacy_flat_key_only_goes_to_the_default_entry() {
+        // Settings that already have entries (so migrate() copies nothing)
+        // but still carry the old flat key.
+        let mut settings = legacy_settings();
+        settings.models.push(entry_at("default", ProviderType::OpenAI, "https://legacy.example/v1", "m"));
+        settings.models.push(entry_at("openai", ProviderType::OpenAI, "https://api.openai.com/v1", "m"));
+        settings.active_model = "openai".into();
+        settings.migrate();
+        assert_eq!(settings.saved_key_for("default").as_deref(), Some("sk-legacy"));
+        // The active entry doesn't inherit it.
+        assert_eq!(settings.saved_key_for("openai"), None);
+    }
+
+    #[test]
+    fn the_keyring_key_is_pinned_to_one_entry() {
+        let mut settings = Settings {
+            credential_store: CredentialStore::Keyring,
+            active_model: "kimi-global".into(),
+            ..Settings::default()
+        };
+        // Settings saved before the record existed: the entry the wizard
+        // made active is the one the key was saved for. Pinned once.
+        assert!(settings.pin_keyring_entry());
+        assert_eq!(settings.keyring_entry.as_deref(), Some("kimi-global"));
+        settings.active_model = "openai".into();
+        assert!(!settings.pin_keyring_entry());
+        assert_eq!(settings.keyring_entry.as_deref(), Some("kimi-global"));
+        // Without the keyring there's nothing to pin.
+        let mut file = Settings { active_model: "x".into(), ..Settings::default() };
+        assert!(!file.pin_keyring_entry());
+        assert_eq!(file.keyring_entry, None);
+        // The record is saved, and left out when empty.
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("\"keyring_entry\":\"kimi-global\""), "{json}");
+        assert!(!serde_json::to_string(&file).unwrap().contains("keyring_entry"));
+    }
+
+    #[test]
+    fn rename_and_remove_keep_keys_with_their_entry() {
+        let mut settings = Settings {
+            credential_store: CredentialStore::Keyring,
+            keyring_entry: Some("kimi".into()),
+            active_model: "kimi".into(),
+            ..Settings::default()
+        };
+        settings.models.push(entry_at("kimi", ProviderType::OpenAI, "https://api.kimi.ai/coding/v1", "m"));
+        settings.models.push(entry_at("local", ProviderType::OpenAI, "http://local-llm:8000/v1", "m"));
+        settings.api_keys.insert("local".into(), "local-key".into());
+        settings.rename_entry_keys("kimi", "kimi-work");
+        assert_eq!(settings.keyring_entry.as_deref(), Some("kimi-work"));
+        assert_eq!(settings.active_model, "kimi-work");
+        settings.rename_entry_keys("local", "lab");
+        assert_eq!(settings.api_keys.get("lab").map(String::as_str), Some("local-key"));
+        assert!(!settings.api_keys.contains_key("local"));
+        // Removing the keyring's entry forgets the record, so the key can't
+        // pass to a new entry that reuses the name.
+        settings.active_model = "lab".into();
+        settings.models[0].name = "kimi-work".into();
+        assert!(settings.remove_model("kimi-work"));
+        assert_eq!(settings.keyring_entry, None);
     }
 
     #[test]
