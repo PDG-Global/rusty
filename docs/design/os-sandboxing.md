@@ -58,8 +58,9 @@ Out of scope (unchanged):
   calls" below), but they are not sandboxed.
 - File tools (`file_read`, `file_write`, `file_edit`, `glob`, `grep`),
   which already canonicalize through `resolve_path` in
-  `crates/tools/src/lib.rs`. The OS sandbox complements them; it does not
-  replace the Rust-level path validation.
+  `crates/tools/src/lib.rs` (canonicalized `starts_with` check plus a
+  `verify_not_escaping_symlink` pre-op guard). The OS sandbox complements
+  them; it does not replace the Rust-level path validation.
 - `BypassPermissions` mode, which intentionally opts out of both the
   static check and the sandbox. That opt-out must stay explicit and
   documented.
@@ -91,6 +92,12 @@ Both platforms deny `$HOME` reads by default and allow only named roots:
 - System roots, read-only: `/usr`, `/lib*`, `/bin`, `/etc`, `/System`,
   `/Library` (macOS).
 - `$TMPDIR` (read+write).
+- `$CARGO_TARGET_DIR` (read+write) when set. Build hygiene keeps cargo
+  target directories outside the workspace by design; this is build output,
+  not on `PATH`, so it is a safe write root. (The `cargo --target-dir`
+  command-line flag pointing outside the workspace stays blocked by the
+  static layer — the environment variable is the sanctioned route; do not
+  "fix" that asymmetry.)
 - Toolchain cache subdirectories only (see "Toolchain homes").
 
 Everything else under `$HOME` — `~/.ssh`, `~/.aws`, `~/.kube`,
@@ -162,6 +169,12 @@ environment is built with `env_clear()` plus an explicit allowlist:
 - Runtime: `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`.
 - Network proxies (only): `http_proxy`, `https_proxy`, `HTTP_PROXY`,
   `HTTPS_PROXY`, `no_proxy`, `NO_PROXY`.
+- Toolchain configuration family: `CARGO_TARGET_DIR`, `CARGO_*`,
+  `RUSTFLAGS`, `CC`/`CXX`/`AR`, `CFLAGS`/`CXXFLAGS`/`LDFLAGS`, `SDKROOT`,
+  `MACOSX_DEPLOYMENT_TARGET`, `PKG_CONFIG_PATH`, `BINDGEN_*`. These are
+  how toolchains are configured on real machines; dropping them breaks
+  builds. They configure compilation, they do not grant file-system
+  access beyond the rules above.
 
 Everything else is dropped — in particular no `*API_KEY`, `*TOKEN`, or
 `*SECRET` variables, and no `GIT_*` variables (which can redirect ssh or
@@ -171,7 +184,8 @@ passthrough: allowlist, not inherit-and-scrub.
 ### Network
 
 Denied by default. Cargo/git workflows that need the network opt in with
-a setting (`sandbox.network: allow`). With network allowed, the sandbox
+a setting (`sandbox.network: allow`), remembered per session/per project
+so build sessions do not re-prompt. With network allowed, the sandbox
 guarantees file-system and IPC containment only, not data egress — see
 the threat model.
 
@@ -245,8 +259,11 @@ Linux CI runners), one set per must-address item:
    `*TOKEN`, or `*SECRET` variables and only the allowlisted names.
 6. **Network:** outbound `curl` fails by default and succeeds with
    `sandbox.network: allow`.
-7. Regression: in-workspace `cargo check` and a build writing into the
-   workspace still succeed; timeout/cancel still kill the process group.
+7. Regression: `cargo check` succeeds with an out-of-workspace
+   `$CARGO_TARGET_DIR`, and a build writing into the workspace succeeds;
+   the existing `timeout_kills_background_children` test is re-run through
+   the sandbox wrapper (macOS) to prove the process-group kill still
+   reaches the whole tree.
 8. Unit tests for profile/ruleset generation as pure functions over a
    given working directory and environment.
 
