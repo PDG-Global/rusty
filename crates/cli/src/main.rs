@@ -589,18 +589,27 @@ async fn main() -> Result<()> {
              commands run with the environment allowlist and static checks only."
         );
     }
-    // Approval mode: yolo replaces the approval prompts. It is refused for
-    // now: without the prompts nothing stops a bash command from rewriting
-    // the paths that get code execution later (.git/config, hooks, CI
-    // workflows), and the OS sandbox does not cover that on its own. It
-    // lands with the guard that checks and restores those paths around
-    // every command.
+    // Approval mode: yolo replaces the approval prompts. It removes the
+    // human from the prompt tier, so it runs only where the kernel can be
+    // relied on: never alongside --permissions bypass (between them the
+    // two flags would leave nothing at all), and only where the OS sandbox
+    // is enforced. With those in place the protected-set guard around
+    // every bash command covers what the prompts used to catch.
     let approval_mode: rusty_core::permissions::ApprovalMode = args.approval_mode.into();
     if approval_mode == rusty_core::permissions::ApprovalMode::Yolo {
-        return Err(anyhow::anyhow!(
-            "--approval-mode yolo is not available yet: it removes the approval \
-             prompts and needs the protected-path guard that lands with it"
-        ));
+        if config.permission_mode == PermissionMode::BypassPermissions {
+            return Err(anyhow::anyhow!(
+                "--approval-mode yolo cannot be combined with --permissions bypass: \
+                 yolo removes the approval prompts and bypass removes the permission \
+                 checks, leaving nothing to guard the paths that get code execution later"
+            ));
+        }
+        if !rusty_core::sandbox::enforcement_available() {
+            return Err(anyhow::anyhow!(
+                "--approval-mode yolo needs OS-level sandbox enforcement, which is \
+                 not available on this platform yet"
+            ));
+        }
     }
     // Host-chosen session ids become path segments; refuse anything else
     // before it can reach the filesystem.
@@ -818,6 +827,7 @@ async fn main() -> Result<()> {
         config.clone(),
         Some(background_manager.clone()),
         fast_provider.clone(),
+        approval_mode,
     );
     tools.push(Box::new(agent_tool));
 

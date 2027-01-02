@@ -248,7 +248,19 @@ impl Agent {
 
     /// Set the permission mode. Entering Plan from another mode records that
     /// mode so approval (or `exit_plan_mode()`) can restore it.
+    ///
+    /// The `BypassPermissions` + `Yolo` combination is refused: the
+    /// startup gate forbids it (bypass removes the permission checks and
+    /// yolo the approval prompts, leaving nothing), and a later mode
+    /// change must not slip past that gate. The mode is left unchanged.
     pub fn set_permission_mode(&mut self, mode: PermissionMode) {
+        if mode == PermissionMode::BypassPermissions && self.approval_mode == ApprovalMode::Yolo {
+            warn!(
+                "refusing to enter BypassPermissions under yolo: together the two \
+                 modes leave nothing to guard the paths that get code execution later"
+            );
+            return;
+        }
         if mode == PermissionMode::Plan && self.permission_mode != PermissionMode::Plan {
             self.pre_plan_mode = self.permission_mode;
         } else if mode != PermissionMode::Plan {
@@ -263,10 +275,30 @@ impl Agent {
         self.permission_mode
     }
 
+    /// How the prompt tier answers.
+    pub fn approval_mode(&self) -> ApprovalMode {
+        self.approval_mode
+    }
+
     /// Set how the interactive approval tier answers. `Yolo` skips the
     /// prompt tier only — plan mode, protected-path refusals, rule denies
     /// and the OS sandbox run before it and are untouched.
+    ///
+    /// `Yolo` is refused while `BypassPermissions` is the current mode or
+    /// the mode planning will return to, for the same reason the startup
+    /// gate forbids the combination (see [`Self::set_permission_mode`]);
+    /// the mode is left unchanged.
     pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
+        if mode == ApprovalMode::Yolo
+            && (self.permission_mode == PermissionMode::BypassPermissions
+                || self.pre_plan_mode == PermissionMode::BypassPermissions)
+        {
+            warn!(
+                "refusing yolo with BypassPermissions current or pending: together the two \
+                 modes leave nothing to guard the paths that get code execution later"
+            );
+            return;
+        }
         self.approval_mode = mode;
     }
 
@@ -291,7 +323,11 @@ impl Agent {
     /// Leave plan mode without approval flow, restoring the previous mode.
     pub fn exit_plan_mode(&mut self) {
         if self.is_planning() {
-            self.permission_mode = self.pre_plan_mode;
+            // Through the setter: the bypass + yolo pair is refused there
+            // whatever route the modes took to get here. The setters
+            // already make the pair unreachable; this keeps every mode
+            // change on the one checked route.
+            self.set_permission_mode(self.pre_plan_mode);
         }
     }
 
@@ -746,7 +782,9 @@ impl Agent {
                 );
             }
         };
-        self.permission_mode = new_mode;
+        // Through the setter: the bypass + yolo pair is refused there
+        // whatever route the modes took to get here.
+        self.set_permission_mode(new_mode);
         self.pre_plan_mode = PermissionMode::Default;
         self.create_tasks_from_plan(&plan);
         debug!("Plan approved; permission mode is now {:?}", new_mode);
@@ -1348,6 +1386,7 @@ impl Agent {
                 let ctx = ToolContext {
                     working_dir: self.working_dir.clone(),
                     permission_mode: self.permission_mode,
+                    approval_mode: self.approval_mode,
                     cancel: callbacks.cancel.cloned(),
                     on_question: callbacks.on_question.cloned(),
                 };
@@ -1486,6 +1525,7 @@ impl Agent {
                 ).await;
 
                 let mut end_with_plan: Option<String> = None;
+                let mut guard_violation: Option<String> = None;
                 for (((tc, decision), result), dup) in permission_results.iter().zip(results).zip(is_duplicate) {
                     // Duplicate calls get a synthetic result instead of re-executing.
                     if dup {
@@ -1533,6 +1573,14 @@ impl Agent {
                     let tool_result = match result {
                         Some(Ok(r)) => r,
                         Some(Err(e)) => {
+                            if let RustyError::ProtectedSetViolation(_) = e {
+                                // The command changed the protected set: it
+                                // was restored by the guard, the result below
+                                // is the denial, and the run ends after all
+                                // results of this turn are recorded.
+                                warn!("Tool {} set off the protected-set guard: {}", tc.name, e);
+                                guard_violation = Some(e.to_string());
+                            }
                             debug!("Tool {} failed: {}", tc.name, e);
                             ToolResult::error(e.to_string())
                         }
@@ -1620,6 +1668,12 @@ impl Agent {
                     if tc.name == "todowrite" && !tool_result.is_error {
                         self.turns_since_todowrite = 0;
                     }
+                }
+
+                // The protected set changed under a command and was restored:
+                // nothing that follows may build on it, so the run ends here.
+                if let Some(violation) = guard_violation {
+                    return Err(RustyError::ProtectedSetViolation(violation));
                 }
 
                 // No way to ask for approval: the plan is recorded and the run ends.

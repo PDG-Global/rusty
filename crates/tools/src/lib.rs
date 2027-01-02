@@ -35,6 +35,10 @@ pub type QuestionCallback = std::sync::Arc<
 pub struct ToolContext {
     pub working_dir: PathBuf,
     pub permission_mode: rusty_core::PermissionMode,
+    /// How the prompt tier answers. Under `Yolo` the bash tool runs the
+    /// protected-set guard around every command (see
+    /// `rusty_core::protected_set`).
+    pub approval_mode: rusty_core::permissions::ApprovalMode,
     pub cancel: Option<CancelToken>,
     pub on_question: Option<QuestionCallback>,
 }
@@ -44,6 +48,7 @@ impl std::fmt::Debug for ToolContext {
         f.debug_struct("ToolContext")
             .field("working_dir", &self.working_dir)
             .field("permission_mode", &self.permission_mode)
+            .field("approval_mode", &self.approval_mode)
             .field("cancel", &self.cancel)
             .field("on_question", &self.on_question.is_some())
             .finish()
@@ -199,6 +204,15 @@ impl ToolResult {
 }
 
 #[async_trait]
+/// A tool the agent can call.
+///
+/// **If your tool executes commands:** the yolo protected-set guard lives
+/// in the bash tool (snapshot of the protected set before the command,
+/// process-group reap after, verify + restore + deny + end-run on any
+/// change — `rusty_core::protected_set`). Any new tool that runs
+/// commands must carry the same guard, and
+/// `bash_is_the_only_tool_that_runs_commands` in `bash.rs` must be
+/// updated with it.
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn description(&self) -> &str;

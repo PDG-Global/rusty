@@ -86,6 +86,13 @@ pub struct SandboxPlan {
     pub confirmed_git_dirs: Vec<PathBuf>,
     pub proc_visibility: ProcVisibility,
     pub network: NetworkPolicy,
+    /// Deny `setsid`/`setpgid` in the syscall filter. Set when the
+    /// approval tier is yolo: the harness reaps the command's process
+    /// group after it returns, and a process that could leave the group
+    /// (a new session, a move to another group) would outlive the reap
+    /// and could write after the protected-set comparison. The caller
+    /// sets this on the built plan (`build_plan` leaves it off).
+    pub deny_session_escape: bool,
     /// The child environment: allowlisted names only, secrets dropped.
     pub child_env: Vec<(OsString, OsString)>,
 }
@@ -177,7 +184,7 @@ pub fn build_plan(
     // (extracted crate sources run build scripts on the next unsandboxed
     // build), and the homes' credential files hold the same tokens the
     // environment filter strips.
-    let (cargo_home, rustup_home) = toolchain_homes(&get_path, home.as_deref());
+    let (cargo_home, rustup_home) = toolchain_homes(get_path, home.as_deref());
     let mut toolchain_roots: Vec<PathBuf> = Vec::new();
     let mut toolchain_files: Vec<PathBuf> = Vec::new();
     if let Some(ch) = &cargo_home {
@@ -230,6 +237,7 @@ pub fn build_plan(
         confirmed_git_dirs: Vec::new(),
         proc_visibility: ProcVisibility::WholeTree,
         network,
+        deny_session_escape: false,
         child_env: filter_child_env(env),
     }
 }
@@ -1709,7 +1717,14 @@ mod tests {
             NetworkPolicy::Denied,
         );
         let resolved = resolve_and_validate_inner(plan, Path::new("/etc/rusty"), true);
-        assert!(resolved.is_err(), "{:?}", resolved.err());
+        // The message pins the belt itself: without it, the extended
+        // credential loop can still refuse the same layout on systems
+        // where /etc canonicalises past the literal system-root exemption.
+        let err = resolved.err().unwrap_or_default();
+        assert!(
+            err.contains("overlaps the credential store"),
+            "belt must fire first: {err}"
+        );
         // The same store shape as a default (not host-set) keeps the
         // documented exemption for a home under a system root.
         let plan = build_plan(

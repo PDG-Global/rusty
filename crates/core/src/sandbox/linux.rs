@@ -137,7 +137,7 @@ pub fn attach(cmd: &mut std::process::Command, plan: SandboxPlan) -> Result<Sand
     let rules = prepare_rules(&plan)?;
     // The filter buffer is allocated here, in the parent: the pre-exec
     // hook must not allocate after fork.
-    let mut filter = build_socket_filter(plan.network);
+    let mut filter = build_socket_filter(plan.network, plan.deny_session_escape);
 
     let mut handled = HANDLED_ALL;
     if abi >= IOCTL_DEV_ABI {
@@ -416,7 +416,8 @@ fn add_rule(ruleset_fd: libc::c_int, rule: &PreparedRule) -> Result<(), String> 
 
 // ── seccomp companion ─────────────────────────────────────────────────
 
-/// The socket/io_uring filter, built in the parent. All jumps are forward.
+/// The socket/io_uring/session-escape filter, built in the parent. All
+/// jumps are forward.
 ///
 /// - Foreign-architecture syscalls (i386 `int 0x80`, x32 `nr | 0x40000000`
 ///   in a 64-bit process) kill the process: the same kernel call has a
@@ -428,30 +429,40 @@ fn add_rule(ruleset_fd: libc::c_int, rule: &PreparedRule) -> Result<(), String> 
 ///   denied; AF_INET/AF_INET6 only with network allowed. Everything else
 ///   (AF_UNIX, NETLINK, VSOCK, PACKET, ALG, RDS, SMC, ...) is denied —
 ///   AF_UNIX reaches the ssh agent, docker.sock and the user bus.
+/// - With `deny_session_escape`, `setsid`, `setpgid`, `ptrace`,
+///   `process_vm_readv` and `process_vm_writev` are denied: a process
+///   that could start a new session or move to another process group
+///   would leave the group the harness reaps after the command and could
+///   write after the protected-set comparison, and one that could attach
+///   to the harness (same uid, unsandboxed) could write behind the
+///   comparison or read credentials the run stripped from its
+///   environment. (The pre-exec hook's own `setsid` runs before this
+///   filter is installed, so the command's own group is unaffected.)
 ///
-/// Layout (network on):
+/// Layout (network on, session escape denied):
 ///   0  A = nr
 ///   1  A >= 0x40000000 -> DENY            (x32 / non-native numbering)
 ///   2  A = arch
 ///   3  A == native -> 5, else 4
 ///   4  RET KILL_PROCESS                   (foreign arch)
 ///   5  A = nr
-///   6  A == socket -> family block
-///   7  A == socketpair -> DENY
-///   8  A == io_uring_setup -> DENY
-///   9  A == io_uring_enter -> DENY
-///  10  A == io_uring_register -> DENY, else ALLOW
-///  11  A = args[0] (address family)       (family block)
-///  12  A == AF_INET -> ALLOW
-///  13  A == AF_INET6 -> ALLOW, else DENY
-///  14  RET DENY
-///  15  RET ALLOW
+///   6.. one compare per denied call: a match goes to DENY (socket goes
+///       to the family block when network is on); the chain's last
+///       compare falls through to ALLOW, the rest to the next compare
+///   ..  A = args[0] (address family)       (family block)
+///       A == AF_INET -> ALLOW
+///       A == AF_INET6 -> ALLOW, else DENY
+///   ..  RET DENY
+///       RET ALLOW
 ///
 /// Network off: `socket` compares against DENY directly and the family
 /// block is omitted. The compare chain falls through on a mismatch: only
-/// the last compare (io_uring_register) may jump to ALLOW — giving every
-/// compare a direct ALLOW fallback would skip the ones after it.
-fn build_socket_filter(network: NetworkPolicy) -> Vec<libc::sock_filter> {
+/// the last compare may jump to ALLOW — giving every compare a direct
+/// ALLOW fallback would skip the ones after it.
+fn build_socket_filter(
+    network: NetworkPolicy,
+    deny_session_escape: bool,
+) -> Vec<libc::sock_filter> {
     let bpf_ld = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
     let bpf_jeq = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
     let bpf_jge = (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K) as u16;
@@ -459,21 +470,36 @@ fn build_socket_filter(network: NetworkPolicy) -> Vec<libc::sock_filter> {
     let insn = |code: u16, jt: u8, jf: u8, k: u32| libc::sock_filter { code, jt, jf, k };
 
     let family_block = network == NetworkPolicy::Allowed;
-    let mut prog = vec![
-        insn(bpf_ld, 0, 0, 0),                                   // 0: nr
-        insn(bpf_jge, 0, 0, NON_NATIVE_NR),                      // 1: x32 guard
-        insn(bpf_ld, 0, 0, 4),                                   // 2: arch
-        insn(bpf_jeq, 1, 0, AUDIT_ARCH_NATIVE),                  // 3: native -> 5
-        insn(bpf_ret, 0, 0, SECCOMP_RET_KILL_PROCESS),           // 4
-        insn(bpf_ld, 0, 0, 0),                                   // 5: nr again
-        insn(bpf_jeq, 0, 0, libc::SYS_socket as u32),            // 6
-        insn(bpf_jeq, 0, 0, libc::SYS_socketpair as u32),        // 7
-        insn(bpf_jeq, 0, 0, libc::SYS_io_uring_setup as u32),    // 8
-        insn(bpf_jeq, 0, 0, libc::SYS_io_uring_enter as u32),    // 9
-        insn(bpf_jeq, 0, 0, libc::SYS_io_uring_register as u32), // 10
+    let mut chain: Vec<i64> = vec![
+        libc::SYS_socket,
+        libc::SYS_socketpair,
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
     ];
+    if deny_session_escape {
+        chain.push(libc::SYS_setsid);
+        chain.push(libc::SYS_setpgid);
+        chain.push(libc::SYS_ptrace);
+        chain.push(libc::SYS_process_vm_readv);
+        chain.push(libc::SYS_process_vm_writev);
+    }
+    chain.push(libc::SYS_io_uring_register);
+
+    let mut prog = vec![
+        insn(bpf_ld, 0, 0, 0),                                 // 0: nr
+        insn(bpf_jge, 0, 0, NON_NATIVE_NR),                    // 1: x32 guard
+        insn(bpf_ld, 0, 0, 4),                                 // 2: arch
+        insn(bpf_jeq, 1, 0, AUDIT_ARCH_NATIVE),                // 3: native -> reload nr
+        insn(bpf_ret, 0, 0, SECCOMP_RET_KILL_PROCESS),         // 4
+        insn(bpf_ld, 0, 0, 0),                                 // 5: nr again
+    ];
+    let chain_at = prog.len() as u8;
+    for sys in &chain {
+        prog.push(insn(bpf_jeq, 0, 0, *sys as u32));
+    }
+    let family_at = prog.len() as u8;
     if family_block {
-        // 11-13: the family allowlist block
+        // The family allowlist block.
         prog.push(insn(bpf_ld, 0, 0, 16)); // args[0]
         prog.push(insn(bpf_jeq, 0, 0, libc::AF_INET as u32));
         prog.push(insn(bpf_jeq, 0, 0, libc::AF_INET6 as u32));
@@ -482,7 +508,6 @@ fn build_socket_filter(network: NetworkPolicy) -> Vec<libc::sock_filter> {
     prog.push(insn(bpf_ret, 0, 0, SECCOMP_RET_ERRNO_EPERM));
     let allow_at = prog.len() as u8;
     prog.push(insn(bpf_ret, 0, 0, SECCOMP_RET_ALLOW));
-    let family_at = 11u8;
     debug_assert!(deny_at < allow_at);
 
     // Patch jumps (jt/jf are relative to the next instruction). Every
@@ -494,13 +519,21 @@ fn build_socket_filter(network: NetworkPolicy) -> Vec<libc::sock_filter> {
     prog[1].jt = rel(1, deny_at); // x32 nrs: deny
     prog[3].jt = rel(3, 5); // native arch -> reload nr
     prog[3].jf = rel(3, 4); // foreign arch -> kill
-    prog[6].jt = rel(6, if family_block { family_at } else { deny_at });
-    for i in [7u8, 8, 9] {
-        prog[i as usize].jt = rel(i, deny_at);
-        prog[i as usize].jf = 0; // fall through to the next compare
+    for (i, _) in chain.iter().enumerate() {
+        let at = chain_at + i as u8;
+        if i == 0 {
+            // socket: a match goes to the family block when there is
+            // one, else straight to DENY.
+            prog[at as usize].jt = rel(at, if family_block { family_at } else { deny_at });
+        } else {
+            prog[at as usize].jt = rel(at, deny_at);
+        }
+        if i == chain.len() - 1 {
+            // The last compare falls through to ALLOW.
+            prog[at as usize].jf = rel(at, allow_at);
+        }
+        // The rest fall through (jf = 0) to the next compare.
     }
-    prog[10].jt = rel(10, deny_at);
-    prog[10].jf = rel(10, allow_at);
     if family_block {
         let f1 = family_at + 1;
         let f2 = family_at + 2;
@@ -595,7 +628,7 @@ mod tests {
 
     #[test]
     fn filter_verdicts_network_denied() {
-        let prog = build_socket_filter(NetworkPolicy::Denied);
+        let prog = build_socket_filter(NetworkPolicy::Denied, false);
         let native = AUDIT_ARCH_NATIVE;
         let foreign = 0x4000_0003; // AUDIT_ARCH_I386
                                    // Socket families: all denied (the allowlist is empty).
@@ -644,8 +677,57 @@ mod tests {
     }
 
     #[test]
+    fn filter_denies_session_escape_only_when_asked() {
+        let native = AUDIT_ARCH_NATIVE;
+        let prog = build_socket_filter(NetworkPolicy::Denied, true);
+        assert_eq!(run_filter(&prog, libc::SYS_setsid as u32, native, 0), "deny");
+        assert_eq!(
+            run_filter(&prog, libc::SYS_setpgid as u32, native, 0),
+            "deny"
+        );
+        assert_eq!(
+            run_filter(&prog, libc::SYS_ptrace as u32, native, 0),
+            "deny"
+        );
+        assert_eq!(
+            run_filter(&prog, libc::SYS_process_vm_readv as u32, native, 0),
+            "deny"
+        );
+        assert_eq!(
+            run_filter(&prog, libc::SYS_process_vm_writev as u32, native, 0),
+            "deny"
+        );
+        // The rest of the chain is unaffected: sockets still denied,
+        // ordinary syscalls still pass.
+        assert_eq!(
+            run_filter(&prog, libc::SYS_socket as u32, native, 1),
+            "deny"
+        );
+        assert_eq!(run_filter(&prog, libc::SYS_read as u32, native, 0), "allow");
+        // Without the flag they are ordinary syscalls.
+        let prog = build_socket_filter(NetworkPolicy::Denied, false);
+        assert_eq!(run_filter(&prog, libc::SYS_setsid as u32, native, 0), "allow");
+        assert_eq!(
+            run_filter(&prog, libc::SYS_setpgid as u32, native, 0),
+            "allow"
+        );
+        assert_eq!(
+            run_filter(&prog, libc::SYS_ptrace as u32, native, 0),
+            "allow"
+        );
+        assert_eq!(
+            run_filter(&prog, libc::SYS_process_vm_readv as u32, native, 0),
+            "allow"
+        );
+        assert_eq!(
+            run_filter(&prog, libc::SYS_process_vm_writev as u32, native, 0),
+            "allow"
+        );
+    }
+
+    #[test]
     fn filter_verdicts_network_allowed() {
-        let prog = build_socket_filter(NetworkPolicy::Allowed);
+        let prog = build_socket_filter(NetworkPolicy::Allowed, false);
         let native = AUDIT_ARCH_NATIVE;
         // The family allowlist: only AF_INET / AF_INET6 pass.
         assert_eq!(

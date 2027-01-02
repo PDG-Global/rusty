@@ -57,6 +57,7 @@ pub async fn spawn_subagent(
     task: String,
     subagent_type: String,
     parent_permission_mode: PermissionMode,
+    parent_approval_mode: rusty_core::permissions::ApprovalMode,
     cancel: Option<CancelToken>,
 ) -> Result<SubagentState, RustyError> {
     // Sub-agents cannot prompt the user interactively, so Default mode
@@ -81,6 +82,10 @@ pub async fn spawn_subagent(
     let handle = tokio::spawn(async move {
         let mut agent = Agent::new(provider, tools, config, working_dir, system_prompt);
         agent.set_permission_mode(effective_mode);
+        // The prompt tier follows the parent: under yolo the sub-agent's
+        // calls are answered the same way (and its bash commands carry the
+        // same protected-set guard).
+        agent.set_approval_mode(parent_approval_mode);
         agent.set_max_turns(50);
         let callbacks = AgentCallbacks {
             cancel: cancel.as_ref(),
@@ -128,6 +133,7 @@ pub async fn resume_subagent(
     provider: Arc<dyn LlmProvider>,
     state: SubagentState,
     new_task: String,
+    parent_approval_mode: rusty_core::permissions::ApprovalMode,
     cancel: Option<CancelToken>,
 ) -> Result<SubagentState, RustyError> {
     let tools = if state.subagent_type == "explore" {
@@ -152,6 +158,7 @@ pub async fn resume_subagent(
     // Without this, the resumed agent defaults to Default mode which can
     // block waiting for interactive input.
     agent.set_permission_mode(state.effective_permission_mode.clone());
+    agent.set_approval_mode(parent_approval_mode);
     agent.set_max_turns(50);
     // Seed with previous conversation history
     for msg in state.messages {
@@ -190,8 +197,10 @@ pub fn make_agent_tool(
     config: Config,
     background_manager: Option<Arc<rusty_tools::background::BackgroundManager>>,
     fast_provider: Option<Arc<dyn LlmProvider>>,
+    approval_mode: rusty_core::permissions::ApprovalMode,
 ) -> rusty_tools::agent::AgentTool {
     let parent_mode = config.permission_mode;
+    let parent_approval_mode = approval_mode;
     let registry: Arc<Mutex<HashMap<String, SubagentState>>> = Arc::new(Mutex::new(HashMap::new()));
     let spawn_fn = Arc::new(
         move |task: String,
@@ -239,11 +248,11 @@ pub fn make_agent_tool(
                         .cloned()
                         .ok_or_else(|| RustyError::Tool(format!("Subagent '{}' not found. It may have expired (max 10 kept).", resume)))?;
                     drop(reg);
-                    resume_subagent(provider, state, task, cancel).await?
+                    resume_subagent(provider, state, task, parent_approval_mode, cancel).await?
                 } else {
                     // Sub-agents get all tools except the agent tool (to prevent recursive spawning)
                     let tools: Vec<Box<dyn rusty_tools::Tool>> = rusty_tools::all_tools();
-                    spawn_subagent(provider, tools, config, working_dir, system_prompt, task, subagent_type.clone(), parent_mode, cancel).await?
+                    spawn_subagent(provider, tools, config, working_dir, system_prompt, task, subagent_type.clone(), parent_mode, parent_approval_mode, cancel).await?
                 };
                 let agent_id = if resumed {
                     resume

@@ -502,7 +502,7 @@ pub fn home_isolation_violation(
         ));
     }
     let home = crate::sandbox::canon_deep(&raw);
-    for (kind, roots) in [("written", write_roots), ("read", read_roots)] {
+    for (kind, roots) in [("write to", write_roots), ("read", read_roots)] {
         for root in roots {
             let root = crate::sandbox::canon_deep(root);
             if home.starts_with(&root) {

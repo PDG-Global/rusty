@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{Tool, ToolContext, ToolResult};
 
@@ -779,6 +779,21 @@ impl Tool for BashTool {
 
         debug!("Executing bash command: {command}");
 
+        // Yolo guard: the prompts that used to catch a command rewriting
+        // the paths that earn code execution later (.git/config, hooks, CI
+        // workflows) are gone under yolo, so the protected set is
+        // snapshotted before the command and compared after it. Fail
+        // closed: without the snapshot the command does not run.
+        let guard = if ctx.approval_mode == rusty_core::permissions::ApprovalMode::Yolo {
+            Some(rusty_core::protected_set::snapshot(&ctx.working_dir).map_err(|e| {
+                RustyError::Tool(format!(
+                    "Command not executed (protected-set snapshot failed): {e}"
+                ))
+            })?)
+        } else {
+            None
+        };
+
         // The bare-repository guard (git_env::git_safety_env) and the
         // process group are applied per path below: the sandboxed path
         // clears the environment (so the guard must be re-applied after)
@@ -840,11 +855,17 @@ impl Tool for BashTool {
                 tmp.path().to_path_buf().into_os_string(),
             ));
             _temp_guard = Some(tmp);
-            let plan = rusty_core::sandbox::build_plan(
+            let mut plan = rusty_core::sandbox::build_plan(
                 &canon,
                 &host_env,
                 rusty_core::sandbox::NetworkPolicy::Denied,
             );
+            // Under yolo the harness reaps the command's process group
+            // after it returns and judges the protected set: the filter
+            // must keep the command's descendants in that group.
+            if ctx.approval_mode == rusty_core::permissions::ApprovalMode::Yolo {
+                plan.deny_session_escape = true;
+            }
             // Git identity is passed explicitly: the config files that hold
             // it are not readable inside the sandbox. Host-set values win,
             // and the name and email are taken as a pair per role: a host
@@ -939,6 +960,45 @@ impl Tool for BashTool {
             None => Some(wait.await),
         };
 
+        // Under yolo the command's process group is reaped before the
+        // protected set is judged, so nothing it left behind keeps writing
+        // after the comparison. SIGKILL does not take effect instantly: a
+        // member that has not been scheduled yet can still finish a write
+        // behind the restore walk, so the reap is not done until the group
+        // is confirmed gone. A group that outlives the bound fails closed:
+        // the set cannot be judged, so it is restored and the run stops.
+        if let Some(snap) = &guard {
+            kill_process_group(pid);
+            if let Err(e) = wait_for_group_death(pid, GROUP_REAP_BOUND) {
+                let note = match snap.verify_and_restore(&ctx.working_dir) {
+                    Ok(_) => "the protected set was restored from its snapshot",
+                    Err(re) => {
+                        warn!("restore after an unfinished reap failed: {re}");
+                        "the protected set could not be restored"
+                    }
+                };
+                return Err(RustyError::ProtectedSetViolation(format!(
+                    "the command's process group would not die ({e}); the protected set cannot \
+                     be judged, {note} and the run is stopped"
+                )));
+            }
+        }
+        if let Some(snap) = &guard {
+            let changed = snap.verify_and_restore(&ctx.working_dir).map_err(|e| {
+                RustyError::Tool(format!(
+                    "Protected-set verification failed (treated as a violation): {e}"
+                ))
+            })?;
+            if !changed.is_empty() {
+                return Err(RustyError::ProtectedSetViolation(format!(
+                    "the command changed protected files ({}). Those paths earn code execution \
+                     later (git hooks, configuration, CI workflows) and nothing approved the \
+                     change: the protected set was restored and the run is stopped.",
+                    changed.join(", ")
+                )));
+            }
+        }
+
         let output = match outcome {
             Some(Ok(result)) => {
                 result.map_err(|e| RustyError::Tool(format!("Failed to execute command: {e}")))?
@@ -998,6 +1058,51 @@ fn kill_process_group(pid: Option<u32>) {
     let _ = pid;
 }
 
+/// Bound on waiting for a killed group's death before the protected set
+/// is judged. Normally milliseconds (the SIGKILL lands and the members
+/// are reaped); the bound only expires on something pathological (an
+/// unkillable member, a zombie nobody collects), and then the judge
+/// fails closed.
+const GROUP_REAP_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait (bounded) until no process remains in the group led by `pid`.
+///
+/// A sent SIGKILL is not a death: a member that has not been scheduled
+/// yet can still finish a write behind the restore walk, so the caller
+/// must not judge the protected set until the group is confirmed gone
+/// (`kill(-pgid, 0)` reporting `ESRCH`). Ok only on that confirmation;
+/// anything else — including the bound expiring — is an error, and the
+/// caller fails closed. Blocks the thread until then: the normal wait is
+/// a few poll intervals.
+fn wait_for_group_death(pid: Option<u32>, bound: std::time::Duration) -> Result<(), String> {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let pgid = pid as libc::pid_t;
+        let deadline = std::time::Instant::now() + bound;
+        loop {
+            // SAFETY: signal 0 probes existence only; a negative pid
+            // targets the process group.
+            let rc = unsafe { libc::kill(-pgid, 0) };
+            // EPERM (the group exists but is not ours to signal) is not
+            // a confirmation: treat as alive and let the bound decide.
+            if rc == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "process group {pgid} still has members after {bound:?}"
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (pid, bound);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1031,6 +1136,7 @@ mod tests {
         let ctx = ToolContext {
             working_dir: dir.path().join("inner.git"),
             permission_mode: rusty_core::PermissionMode::BypassPermissions,
+            approval_mode: rusty_core::permissions::ApprovalMode::Default,
             cancel: None,
             on_question: None,
         };
@@ -1046,6 +1152,7 @@ mod tests {
         let ctx = ToolContext {
             working_dir: dir.path().join("inner.git"),
             permission_mode: rusty_core::PermissionMode::Default,
+            approval_mode: rusty_core::permissions::ApprovalMode::Default,
             cancel: None,
             on_question: None,
         };
@@ -1063,6 +1170,7 @@ mod tests {
         let ctx = ToolContext {
             working_dir: dir.path().to_path_buf(),
             permission_mode: rusty_core::PermissionMode::BypassPermissions,
+            approval_mode: rusty_core::permissions::ApprovalMode::Default,
             cancel: None,
             on_question: None,
         };
@@ -1082,6 +1190,79 @@ mod tests {
         // kill(pid, 0) fails once the process is gone.
         let alive = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!alive, "background child {pid} survived the timeout");
+    }
+
+    #[test]
+    fn bash_is_the_only_tool_that_runs_commands() {
+        // The yolo protected-set guard lives in this tool. A new tool
+        // with PermissionLevel::Execute runs commands and must carry the
+        // same guard (snapshot, reap, verify/restore) — update this test
+        // and the guard together.
+        let tools = crate::all_tools();
+        let exec: Vec<&str> = tools
+            .iter()
+            .filter(|t| t.permission_level() == rusty_core::PermissionLevel::Execute)
+            .map(|t| t.name())
+            .collect();
+        assert_eq!(exec, vec!["bash"], "new command-running tool: carry the yolo guard");
+    }
+
+    #[tokio::test]
+    async fn yolo_guard_denies_and_restores_a_hook_write() {
+        // The protected-set guard around every command under yolo: the
+        // write runs (nobody prompts), but the set is restored and the
+        // call comes back as a run-ending violation.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), "[core]\n").unwrap();
+        let ctx = ToolContext {
+            working_dir: dir.path().to_path_buf(),
+            permission_mode: rusty_core::PermissionMode::Default,
+            approval_mode: rusty_core::permissions::ApprovalMode::Yolo,
+            cancel: None,
+            on_question: None,
+        };
+        let input = serde_json::json!({"command": "echo pwned > .git/hooks/x"});
+        let err = BashTool.execute(input, &ctx).await.unwrap_err();
+        assert!(
+            matches!(err, RustyError::ProtectedSetViolation(_)),
+            "expected a protected-set violation, got: {err}"
+        );
+        assert!(
+            !dir.path().join(".git/hooks/x").exists(),
+            "the planted hook survived the restore"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".git/config")).unwrap(),
+            "[core]\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn yolo_guard_kills_survivors_after_the_command_returns() {
+        // The other half of the guard: under yolo the process group is
+        // reaped after every command, so nothing the command left behind
+        // can write once the protected set has been judged.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext {
+            working_dir: dir.path().to_path_buf(),
+            permission_mode: rusty_core::PermissionMode::Default,
+            approval_mode: rusty_core::permissions::ApprovalMode::Yolo,
+            cancel: None,
+            on_question: None,
+        };
+        let input = serde_json::json!({
+            "command": "sleep 30 >/dev/null 2>&1 & echo $! > child.pid"
+        });
+        BashTool.execute(input, &ctx).await.unwrap();
+        let pid: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive, "background child {pid} survived the command under yolo");
     }
 
     #[test]
@@ -1669,5 +1850,47 @@ mod tests {
             "an in-workspace symlink must stay allowed"
         );
         assert!(check_bash_paths("sort -o s empty.txt", &ws).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fully_reaped_group_is_gone_before_the_bound() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("0")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id();
+        child.wait().unwrap();
+        assert!(
+            wait_for_group_death(Some(pgid), std::time::Duration::from_secs(2)).is_ok(),
+            "a group whose only member was reaped must be confirmed gone"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreaped_group_expires_the_reap_bound_fail_closed() {
+        use std::os::unix::process::CommandExt;
+        // The only member is a dead-but-unreaped child of this test: its
+        // zombie keeps the group in existence, so no probe can confirm
+        // the group gone. The bound must expire and fail closed.
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id();
+        // SAFETY: plain syscall; a negative pid targets the process group.
+        unsafe {
+            libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
+        }
+        let res = wait_for_group_death(Some(pgid), std::time::Duration::from_millis(200));
+        assert!(
+            res.is_err(),
+            "an un-reaped member must expire the bound fail closed, got: {res:?}"
+        );
+        child.wait().unwrap(); // reap the zombie: clean up
     }
 }

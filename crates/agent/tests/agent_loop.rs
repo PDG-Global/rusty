@@ -1224,3 +1224,127 @@ async fn yolo_does_not_defeat_plan_mode() {
     assert_eq!(run(&mut agent).await.unwrap(), "Done.");
     assert!(inputs.lock().unwrap().is_empty(), "plan mode is read-only");
 }
+
+#[tokio::test]
+async fn yolo_and_bypass_never_combine() {
+    // The startup gate forbids the pair (bypass removes the permission
+    // checks, yolo the approval prompts); the setters enforce the same
+    // invariant so a later mode change cannot slip past the gate.
+    let (p, _) = FakeProvider::new(vec![end("Done.")]);
+    let (w, _) = FakeTool::new("fake_write", PermissionLevel::Write);
+    let mut agent = Agent::new(
+        p,
+        vec![w],
+        Config::default(),
+        std::env::temp_dir(),
+        "test system prompt".to_string(),
+    );
+    agent.set_approval_mode(rusty_core::permissions::ApprovalMode::Yolo);
+    agent.set_permission_mode(PermissionMode::BypassPermissions);
+    assert_ne!(
+        agent.permission_mode(),
+        PermissionMode::BypassPermissions,
+        "bypass must be refused under yolo"
+    );
+    let mut agent = Agent::new(
+        FakeProvider::new(vec![end("Done.")]).0,
+        vec![FakeTool::new("fake_write", PermissionLevel::Write).0],
+        Config::default(),
+        std::env::temp_dir(),
+        "test system prompt".to_string(),
+    );
+    agent.set_permission_mode(PermissionMode::BypassPermissions);
+    agent.set_approval_mode(rusty_core::permissions::ApprovalMode::Yolo);
+    // The other direction: yolo must be refused under bypass.
+    assert_ne!(
+        agent.approval_mode(),
+        rusty_core::permissions::ApprovalMode::Yolo,
+        "yolo must be refused under bypass"
+    );
+    // And through plan mode, where bypass is only the pending mode:
+    // bypass -> plan -> yolo would otherwise restore the forbidden pair
+    // at plan approval.
+    let mut agent = Agent::new(
+        FakeProvider::new(vec![end("Done.")]).0,
+        vec![FakeTool::new("fake_write", PermissionLevel::Write).0],
+        Config::default(),
+        std::env::temp_dir(),
+        "test system prompt".to_string(),
+    );
+    agent.set_permission_mode(PermissionMode::BypassPermissions);
+    agent.set_permission_mode(PermissionMode::Plan);
+    agent.set_approval_mode(rusty_core::permissions::ApprovalMode::Yolo);
+    assert_ne!(
+        agent.approval_mode(),
+        rusty_core::permissions::ApprovalMode::Yolo,
+        "yolo must be refused while bypass is the pending mode"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Yolo guard: the protected set around every bash command
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn yolo_guard_denies_a_bash_hook_write_restores_and_ends_the_run() {
+    // The proof for the protected-set guard. Under yolo nothing prompts,
+    // so a bash command that writes .git/hooks/x runs; the guard must
+    // restore the protected set, deny the call and end the run.
+    let dir = std::env::temp_dir().join(format!("rusty-yolo-guard-proof-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+    std::fs::write(dir.join(".git/config"), "[core]\n").unwrap();
+
+    let (p, _) = FakeProvider::new(vec![call(
+        "bash",
+        "{\"command\":\"echo pwned > .git/hooks/x\"}",
+    )]);
+    let mut agent = Agent::new(
+        p,
+        vec![Box::new(rusty_tools::bash::BashTool)],
+        Config::default(),
+        dir.clone(),
+        "test system prompt".to_string(),
+    );
+    agent.set_permission_mode(PermissionMode::Default);
+    agent.set_approval_mode(rusty_core::permissions::ApprovalMode::Yolo);
+    let err = run(&mut agent).await.unwrap_err();
+    assert!(
+        matches!(err, RustyError::ProtectedSetViolation(_)),
+        "the run must end on the violation, got: {err}"
+    );
+    assert!(
+        !dir.join(".git/hooks/x").exists(),
+        "the planted hook must be removed by the restore"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".git/config")).unwrap(),
+        "[core]\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn yolo_guard_leaves_a_clean_bash_command_alone() {
+    // The guard's other direction: an ordinary command under yolo runs to
+    // completion and the run ends normally.
+    let dir = std::env::temp_dir().join(format!("rusty-yolo-guard-clean-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (p, _) = FakeProvider::new(vec![
+        call("bash", "{\"command\":\"echo hi\"}"),
+        end("Done."),
+    ]);
+    let mut agent = Agent::new(
+        p,
+        vec![Box::new(rusty_tools::bash::BashTool)],
+        Config::default(),
+        dir.clone(),
+        "test system prompt".to_string(),
+    );
+    agent.set_permission_mode(PermissionMode::Default);
+    agent.set_approval_mode(rusty_core::permissions::ApprovalMode::Yolo);
+    assert_eq!(run(&mut agent).await.unwrap(), "Done.");
+    let _ = std::fs::remove_dir_all(&dir);
+}
