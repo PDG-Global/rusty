@@ -1163,7 +1163,8 @@ pub fn remembered_scope(tool_name: &str) -> String {
         "file_edit" => "file edits".to_string(),
         "file_write" => "file writes".to_string(),
         "apply_patch" => "patches".to_string(),
-        other => format!("the {other} tool"),
+        // Tool names can come from outside (MCP), so make them safe to show.
+        other => format!("the {} tool", crate::escape::visible_text(other)),
     }
 }
 
@@ -1590,6 +1591,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Once, Deny]
         );
+        assert!(!remembered_scope("x\u{1b}[2Jy").contains('\u{1b}'));
         assert_eq!(
             always_label("bash"),
             "Yes, and always allow exactly this command"
