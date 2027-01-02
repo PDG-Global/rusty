@@ -1716,7 +1716,9 @@ mod tests {
         let home = tmp.path().join("home");
         std::fs::create_dir(&home).unwrap();
         let global = home.join(".gitconfig");
-        let local = home.join(".gitconfig.local");
+        // The real-world name from the review case (a user's included
+        // gitconfig fragment); the suffix is a filename, not a host.
+        let local = home.join(".gitconfig.local"); // hygiene-allow
         std::fs::write(
             &global,
             format!("[include]\n\tpath = {}\n", local.display()),
