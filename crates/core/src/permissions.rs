@@ -737,12 +737,17 @@ fn classify_cargo_subcommand(args: &[&str]) -> BashClassification {
     }
 
     match sub {
-        "tree" | "metadata" | "version" | "help" | "search" | "verify-project"
-        | "locate-project" => BashClassification::ReadOnly,
+        "version" | "help" | "search" | "verify-project" | "locate-project" => {
+            BashClassification::ReadOnly
+        }
+        // Resolving dependencies can query rustc, which a project's cargo
+        // config can replace with a wrapper; --no-deps skips that.
+        "metadata" if args[1..].contains(&"--no-deps") => BashClassification::ReadOnly,
         // These compile the package, which runs its build scripts and proc
-        // macros (and, for test, the tests themselves): project code.
+        // macros (and, for test, the tests themselves), or call rustc, which
+        // a project's cargo config can replace: project code.
         "check" | "clippy" | "test" | "doc" | "rustc" | "rustdoc" | "build" | "run" | "bench"
-        | "b" | "c" | "t" | "r" | "d" => BashClassification::Execute,
+        | "tree" | "metadata" | "b" | "c" | "t" | "r" | "d" => BashClassification::Execute,
         _ => BashClassification::Write,
     }
 }
@@ -980,7 +985,7 @@ mod tests {
             BashClassification::ReadOnly
         );
         assert_eq!(
-            classify_bash_command("cargo tree"),
+            classify_bash_command("cargo fmt --check"),
             BashClassification::ReadOnly
         );
         assert_eq!(
@@ -1088,13 +1093,14 @@ mod tests {
                 "cargo run",
                 "cargo bench",
                 "cargo t",
+                "cargo tree",
+                "cargo metadata --format-version 1",
             ],
             BashClassification::Execute,
         );
         assert_class(
             &[
-                "cargo tree",
-                "cargo metadata --format-version 1",
+                "cargo metadata --no-deps --format-version 1",
                 "cargo version",
                 "cargo help",
                 "cargo search serde",
