@@ -1691,6 +1691,7 @@ async fn run_tui(
                             }
                             Some(rusty_tui::app::TuiCommand::AddModel(entry)) => {
                                 let mut s = Settings::load().await.unwrap_or_default();
+                                seed_default_models(&mut s);
                                 if s.models.iter().any(|m| m.name == entry.name) {
                                     let _ = event_tx.send(AgentTaskEvent::Event(
                                         rusty_tui::app::AgentEvent::Error(format!("Model '{}' already exists.", entry.name)),
@@ -1706,8 +1707,18 @@ async fn run_tui(
                             }
                             Some(rusty_tui::app::TuiCommand::UpdateModel(old_name, entry)) => {
                                 let mut s = Settings::load().await.unwrap_or_default();
+                                seed_default_models(&mut s);
                                 if let Some(idx) = s.models.iter().position(|m| m.name == old_name) {
                                     s.models[idx] = entry.clone();
+                                    if old_name != entry.name {
+                                        // A rename keeps the entry's key and, if it's in use, the active model.
+                                        if let Some(key) = s.api_keys.remove(&old_name) {
+                                            s.api_keys.insert(entry.name.clone(), key);
+                                        }
+                                        if s.active_model == old_name {
+                                            s.active_model = entry.name.clone();
+                                        }
+                                    }
                                     let _ = s.save().await;
                                     let _ = event_tx.send(AgentTaskEvent::Event(
                                         rusty_tui::app::AgentEvent::ResponseComplete(format!("Model '{}' updated.", entry.name)),
@@ -1721,11 +1732,18 @@ async fn run_tui(
                             }
                             Some(rusty_tui::app::TuiCommand::DeleteModel(name)) => {
                                 let mut s = Settings::load().await.unwrap_or_default();
-                                s.models.retain(|m| m.name != name);
-                                let _ = s.save().await;
-                                let _ = event_tx.send(AgentTaskEvent::Event(
-                                    rusty_tui::app::AgentEvent::ResponseComplete(format!("Model '{}' deleted.", name)),
-                                ));
+                                seed_default_models(&mut s);
+                                // remove_model also drops the entry's key and refuses the active model.
+                                if s.remove_model(&name) {
+                                    let _ = s.save().await;
+                                    let _ = event_tx.send(AgentTaskEvent::Event(
+                                        rusty_tui::app::AgentEvent::ResponseComplete(format!("Model '{}' deleted.", name)),
+                                    ));
+                                } else {
+                                    let _ = event_tx.send(AgentTaskEvent::Event(
+                                        rusty_tui::app::AgentEvent::Error(format!("Model '{}' wasn't deleted.", name)),
+                                    ));
+                                }
                                 let _ = event_tx.send(AgentTaskEvent::ReadyForInput);
                             }
                             Some(rusty_tui::app::TuiCommand::SetModelApiKey(name, key)) => {
@@ -2525,12 +2543,20 @@ async fn handle_slash_command(
                     settings.models.clone()
                 };
                 let active_name = settings.active_model.clone();
-                app.settings_overlay = Some(rusty_tui::app::SettingsState::new(
-                    models,
-                    active_name,
-                    settings.thinking_level,
-                    app.permission_mode,
-                ));
+                let keys_saved = models
+                    .iter()
+                    .filter(|m| settings.api_keys.get(&m.name).is_some_and(|k| !k.is_empty()))
+                    .map(|m| m.name.clone())
+                    .collect();
+                app.settings_overlay = Some(
+                    rusty_tui::app::SettingsState::new(
+                        models,
+                        active_name,
+                        settings.thinking_level,
+                        app.permission_mode,
+                    )
+                    .with_keys_saved(keys_saved),
+                );
             }
             app.input.clear();
             app.cursor_pos = 0;
@@ -2653,4 +2679,12 @@ async fn handle_session_picker_select(
     }
 
     app.needs_redraw = true;
+}
+
+/// /settings shows the built-in presets when nothing is saved yet; the first
+/// add, edit or delete saves them so what's stored matches what was shown.
+fn seed_default_models(s: &mut Settings) {
+    if s.models.is_empty() {
+        s.models = rusty_tui::model_registry::default_model_list();
+    }
 }
