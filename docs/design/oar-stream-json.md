@@ -125,15 +125,20 @@ interactive callback, Rusty sends a control request instead of drawing a
 terminal prompt:
 
 ```json
-{"type":"control_request","request_id":"<rusty-generated>","request":{"subtype":"can_use_tool","tool_name":"bash","input":{…},"description":"<raw command as it will run>","display_text":"<escaped preview>","choices":["allow_once","allow_session","deny"]}}
+{"type":"control_request","request_id":"<rusty-generated>","request":{"subtype":"can_use_tool","tool_name":"bash","input":{…},"description":"<raw command as it will run>","display_text":"<escaped preview>","title":"Rusty wants to run a command","choice_labels":{"allow_once":"Yes","allow_session":"Yes, and don't ask again for this exact command until Rusty quits","deny":"No, tell Rusty what to do instead"},"choices":["allow_once","allow_session","deny"]}}
 ```
 
 `input` is the tool's parsed input object (the same object echoed back
 on allow). `description` carries the raw command string exactly as it
 will run, with no truncation. `display_text` is the same content with
-control and invisible characters escaped visibly (the terminal prompt's
-escaping rules, shared with the TUI). `choices` is always
-`["allow_once","allow_session","deny"]`: a remote host never receives
+control and invisible characters escaped visibly. Hosts show
+`display_text`, never `description`. `title` and `choice_labels` come
+from the same `permission_options()` source the terminal prompt uses,
+so the wording stays in sync between modes. `choices` varies per
+request, as the terminal does: commands Rusty cannot key exactly
+(`;`, `|`, `&&`, `$( )`, redirects) offer only
+`["allow_once","deny"]`; a `scope: "session"` answer to a request that
+did not offer it counts as a deny. A remote host never receives
 `allow_always`, because an always grant writes a standing rule into
 `RUSTY_HOME` that applies to every project.
 
@@ -157,9 +162,13 @@ permission tier (rule, plan and protected-path checks) before it can
 run. Input editing by the host is out of v1.
 
 `behavior:"deny"` → `Deny(message or default)`. The reason is fed
-back as the tool's result (`is_error: true`, content carrying the
-reason), exactly as the terminal prompt does — a denial does not
-change the turn structure or inject a new user turn.
+back as the tool's result (`is_error: true`), exactly as the terminal
+prompt does — a denial does not change the turn structure or inject a
+new user turn. The result text uses the terminal's wording and
+cleaning: `Permission denied: the user said no and told you what to
+do instead: <text>` when a reason is present, `User denied` when it
+is empty; control characters become spaces and the text is capped at
+2000 characters (the shared `feedback_denial()` helper).
 
 Fail closed, always: a malformed reply, a reply with the wrong
 `request_id`, a late reply (no reply within the approval timeout),
@@ -173,6 +182,11 @@ defaults to 120 seconds, settable with `--approval-timeout <secs>`.
 This replaces the interactive `PermissionCallback` implementation only
 in stream-json mode; TUI and headless modes keep their existing
 prompts.
+
+The escaping helpers (`visible_text`, `is_hidden_char`,
+`feedback_denial`) live in the TUI crate today; stream-json mode
+shares them with the terminal prompt, so they move to core first
+(no behaviour change).
 
 ## Sessions
 
