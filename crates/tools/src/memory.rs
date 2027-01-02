@@ -244,6 +244,7 @@ mod tests {
         ToolContext {
             working_dir: dir.to_path_buf(),
             permission_mode: rusty_core::PermissionMode::BypassPermissions,
+            approval_mode: rusty_core::permissions::ApprovalMode::Default,
             cancel: None,
             on_question: None,
         }

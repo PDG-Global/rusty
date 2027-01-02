@@ -1348,6 +1348,7 @@ impl Agent {
                 let ctx = ToolContext {
                     working_dir: self.working_dir.clone(),
                     permission_mode: self.permission_mode,
+                    approval_mode: self.approval_mode,
                     cancel: callbacks.cancel.cloned(),
                     on_question: callbacks.on_question.cloned(),
                 };
@@ -1486,6 +1487,7 @@ impl Agent {
                 ).await;
 
                 let mut end_with_plan: Option<String> = None;
+                let mut guard_violation: Option<String> = None;
                 for (((tc, decision), result), dup) in permission_results.iter().zip(results).zip(is_duplicate) {
                     // Duplicate calls get a synthetic result instead of re-executing.
                     if dup {
@@ -1533,6 +1535,14 @@ impl Agent {
                     let tool_result = match result {
                         Some(Ok(r)) => r,
                         Some(Err(e)) => {
+                            if let RustyError::ProtectedSetViolation(_) = e {
+                                // The command changed the protected set: it
+                                // was restored by the guard, the result below
+                                // is the denial, and the run ends after all
+                                // results of this turn are recorded.
+                                warn!("Tool {} set off the protected-set guard: {}", tc.name, e);
+                                guard_violation = Some(e.to_string());
+                            }
                             debug!("Tool {} failed: {}", tc.name, e);
                             ToolResult::error(e.to_string())
                         }
@@ -1620,6 +1630,12 @@ impl Agent {
                     if tc.name == "todowrite" && !tool_result.is_error {
                         self.turns_since_todowrite = 0;
                     }
+                }
+
+                // The protected set changed under a command and was restored:
+                // nothing that follows may build on it, so the run ends here.
+                if let Some(violation) = guard_violation {
+                    return Err(RustyError::ProtectedSetViolation(violation));
                 }
 
                 // No way to ask for approval: the plan is recorded and the run ends.

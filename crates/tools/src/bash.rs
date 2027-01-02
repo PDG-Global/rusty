@@ -779,6 +779,21 @@ impl Tool for BashTool {
 
         debug!("Executing bash command: {command}");
 
+        // Yolo guard: the prompts that used to catch a command rewriting
+        // the paths that earn code execution later (.git/config, hooks, CI
+        // workflows) are gone under yolo, so the protected set is
+        // snapshotted before the command and compared after it. Fail
+        // closed: without the snapshot the command does not run.
+        let guard = if ctx.approval_mode == rusty_core::permissions::ApprovalMode::Yolo {
+            Some(rusty_core::protected_set::snapshot(&ctx.working_dir).map_err(|e| {
+                RustyError::Tool(format!(
+                    "Command not executed (protected-set snapshot failed): {e}"
+                ))
+            })?)
+        } else {
+            None
+        };
+
         // The bare-repository guard (git_env::git_safety_env) and the
         // process group are applied per path below: the sandboxed path
         // clears the environment (so the guard must be re-applied after)
@@ -939,6 +954,28 @@ impl Tool for BashTool {
             None => Some(wait.await),
         };
 
+        // Under yolo the command's process group is reaped before the
+        // protected set is judged, so nothing it left behind keeps writing
+        // after the comparison.
+        if guard.is_some() {
+            kill_process_group(pid);
+        }
+        if let Some(snap) = &guard {
+            let changed = snap.verify_and_restore(&ctx.working_dir).map_err(|e| {
+                RustyError::Tool(format!(
+                    "Protected-set verification failed (treated as a violation): {e}"
+                ))
+            })?;
+            if !changed.is_empty() {
+                return Err(RustyError::ProtectedSetViolation(format!(
+                    "the command changed protected files ({}). Those paths earn code execution \
+                     later (git hooks, configuration, CI workflows) and nothing approved the \
+                     change: the protected set was restored and the run is stopped.",
+                    changed.join(", ")
+                )));
+            }
+        }
+
         let output = match outcome {
             Some(Ok(result)) => {
                 result.map_err(|e| RustyError::Tool(format!("Failed to execute command: {e}")))?
@@ -1031,6 +1068,7 @@ mod tests {
         let ctx = ToolContext {
             working_dir: dir.path().join("inner.git"),
             permission_mode: rusty_core::PermissionMode::BypassPermissions,
+            approval_mode: rusty_core::permissions::ApprovalMode::Default,
             cancel: None,
             on_question: None,
         };
@@ -1046,6 +1084,7 @@ mod tests {
         let ctx = ToolContext {
             working_dir: dir.path().join("inner.git"),
             permission_mode: rusty_core::PermissionMode::Default,
+            approval_mode: rusty_core::permissions::ApprovalMode::Default,
             cancel: None,
             on_question: None,
         };
@@ -1063,6 +1102,7 @@ mod tests {
         let ctx = ToolContext {
             working_dir: dir.path().to_path_buf(),
             permission_mode: rusty_core::PermissionMode::BypassPermissions,
+            approval_mode: rusty_core::permissions::ApprovalMode::Default,
             cancel: None,
             on_question: None,
         };
@@ -1082,6 +1122,64 @@ mod tests {
         // kill(pid, 0) fails once the process is gone.
         let alive = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!alive, "background child {pid} survived the timeout");
+    }
+
+    #[tokio::test]
+    async fn yolo_guard_denies_and_restores_a_hook_write() {
+        // The protected-set guard around every command under yolo: the
+        // write runs (nobody prompts), but the set is restored and the
+        // call comes back as a run-ending violation.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), "[core]\n").unwrap();
+        let ctx = ToolContext {
+            working_dir: dir.path().to_path_buf(),
+            permission_mode: rusty_core::PermissionMode::Default,
+            approval_mode: rusty_core::permissions::ApprovalMode::Yolo,
+            cancel: None,
+            on_question: None,
+        };
+        let input = serde_json::json!({"command": "echo pwned > .git/hooks/x"});
+        let err = BashTool.execute(input, &ctx).await.unwrap_err();
+        assert!(
+            matches!(err, RustyError::ProtectedSetViolation(_)),
+            "expected a protected-set violation, got: {err}"
+        );
+        assert!(
+            !dir.path().join(".git/hooks/x").exists(),
+            "the planted hook survived the restore"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".git/config")).unwrap(),
+            "[core]\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn yolo_guard_kills_survivors_after_the_command_returns() {
+        // The other half of the guard: under yolo the process group is
+        // reaped after every command, so nothing the command left behind
+        // can write once the protected set has been judged.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext {
+            working_dir: dir.path().to_path_buf(),
+            permission_mode: rusty_core::PermissionMode::Default,
+            approval_mode: rusty_core::permissions::ApprovalMode::Yolo,
+            cancel: None,
+            on_question: None,
+        };
+        let input = serde_json::json!({
+            "command": "sleep 30 >/dev/null 2>&1 & echo $! > child.pid"
+        });
+        BashTool.execute(input, &ctx).await.unwrap();
+        let pid: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive, "background child {pid} survived the command under yolo");
     }
 
     #[test]

@@ -671,6 +671,7 @@ async fn bash_tool_runs_sandboxed() {
     let ctx = ToolContext {
         working_dir: f.work.clone(),
         permission_mode: rusty_core::PermissionMode::Default,
+        approval_mode: rusty_core::permissions::ApprovalMode::Default,
         cancel: None,
         on_question: None,
     };
@@ -696,6 +697,7 @@ async fn bash_tool_sandbox_catches_symlink_breakout() {
     let ctx = ToolContext {
         working_dir: f.work.clone(),
         permission_mode: rusty_core::PermissionMode::Default,
+        approval_mode: rusty_core::permissions::ApprovalMode::Default,
         cancel: None,
         on_question: None,
     };

@@ -268,7 +268,7 @@ pub async fn find_git_root(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Convert a path to a safe filename slug.
-/// e.g. `/Users/jeremy/Development/rusty` -> `Users_jeremy_Development_rusty`
+/// e.g. `/home/user/Development/rusty` -> `home_user_Development_rusty`
 pub fn slugify_path(path: &Path) -> String {
     let s = path.to_string_lossy();
     s.trim_start_matches('/')
@@ -303,8 +303,8 @@ mod tests {
 
     #[test]
     fn slugify_unix_path() {
-        let path = PathBuf::from("/Users/jeremy/Development/rusty");
-        assert_eq!(slugify_path(&path), "Users_jeremy_Development_rusty");
+        let path = PathBuf::from("/home/user/Development/rusty");
+        assert_eq!(slugify_path(&path), "home_user_Development_rusty");
     }
 
     #[test]

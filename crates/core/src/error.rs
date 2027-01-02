@@ -17,6 +17,13 @@ pub enum RustyError {
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
 
+    /// A command changed the protected set (`.git/config`, hooks, CI
+    /// workflows and friends). The set is restored before this error is
+    /// produced, and the run ends: the change was deliberate, and nothing
+    /// that follows should build on it.
+    #[error("Protected-set violation: {0}")]
+    ProtectedSetViolation(String),
+
     #[error("Tool error: {0}")]
     Tool(String),
 

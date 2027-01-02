@@ -35,6 +35,10 @@ pub type QuestionCallback = std::sync::Arc<
 pub struct ToolContext {
     pub working_dir: PathBuf,
     pub permission_mode: rusty_core::PermissionMode,
+    /// How the prompt tier answers. Under `Yolo` the bash tool runs the
+    /// protected-set guard around every command (see
+    /// `rusty_core::protected_set`).
+    pub approval_mode: rusty_core::permissions::ApprovalMode,
     pub cancel: Option<CancelToken>,
     pub on_question: Option<QuestionCallback>,
 }
@@ -44,6 +48,7 @@ impl std::fmt::Debug for ToolContext {
         f.debug_struct("ToolContext")
             .field("working_dir", &self.working_dir)
             .field("permission_mode", &self.permission_mode)
+            .field("approval_mode", &self.approval_mode)
             .field("cancel", &self.cancel)
             .field("on_question", &self.on_question.is_some())
             .finish()

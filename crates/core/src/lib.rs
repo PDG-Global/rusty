@@ -12,6 +12,7 @@ pub mod git_env;
 pub mod history;
 pub mod memory;
 pub mod permissions;
+pub mod protected_set;
 pub mod sandbox;
 pub mod session_memory;
 pub mod update;

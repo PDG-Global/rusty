@@ -177,7 +177,7 @@ pub fn build_plan(
     // (extracted crate sources run build scripts on the next unsandboxed
     // build), and the homes' credential files hold the same tokens the
     // environment filter strips.
-    let (cargo_home, rustup_home) = toolchain_homes(&get_path, home.as_deref());
+    let (cargo_home, rustup_home) = toolchain_homes(get_path, home.as_deref());
     let mut toolchain_roots: Vec<PathBuf> = Vec::new();
     let mut toolchain_files: Vec<PathBuf> = Vec::new();
     if let Some(ch) = &cargo_home {
@@ -1709,7 +1709,14 @@ mod tests {
             NetworkPolicy::Denied,
         );
         let resolved = resolve_and_validate_inner(plan, Path::new("/etc/rusty"), true);
-        assert!(resolved.is_err(), "{:?}", resolved.err());
+        // The message pins the belt itself: without it, the extended
+        // credential loop can still refuse the same layout on systems
+        // where /etc canonicalises past the literal system-root exemption.
+        let err = resolved.err().unwrap_or_default();
+        assert!(
+            err.contains("overlaps the credential store"),
+            "belt must fire first: {err}"
+        );
         // The same store shape as a default (not host-set) keeps the
         // documented exemption for a home under a system root.
         let plan = build_plan(
