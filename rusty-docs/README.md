@@ -113,25 +113,16 @@ and remove the `codeBackground` override.
 
 Starlight builds a fully static site, so no adapter is needed.
 
-**Option A — Git integration (recommended)**
-
-1. Push this folder to a GitHub/GitLab repo.
-2. In the Cloudflare dashboard: **Workers & Pages → Create → Pages →
-   Connect to Git**, and pick the repo.
-3. Set the build settings:
-   - **Framework preset:** `Astro`
-   - **Build command:** `npm run build`
-   - **Build output directory:** `dist`
-   - **Node version:** set env var `NODE_VERSION` = `22` (Pages defaults can be old)
-4. **Save and Deploy.** Every push redeploys automatically.
-
-**Option B — Direct upload with Wrangler**
+The site is published by hand, never on push. Build from `main` and upload
+with Wrangler:
 
 ```bash
-npm install
+npm ci
 npm run build
-npx wrangler pages deploy dist --project-name rusty-docs
+npx wrangler pages deploy dist --project-name rusty-docs --branch main
 ```
+
+Use another `--branch` name for a preview deployment.
 
 ### Custom domain
 
