@@ -1,6 +1,6 @@
 # OS-Level Sandboxing for the Bash Tool — Design Spec
 
-- Status: draft for review (not implemented)
+- Status: draft, revised after security review (changes requested on PR #25)
 - Owner: Harry (draft), Ben (bash-tool sanity check), Thomas (security review before implementation)
 - Scope: `BashTool` only — `Command::new("bash")` in `crates/tools/src/bash.rs`
 
@@ -16,6 +16,32 @@ to a prompt — but anything an operator approves then runs unsandboxed, and
 the static check is skipped entirely in `BypassPermissions` mode. Only
 kernel-level enforcement closes the post-approval escape class.
 
+## Threat model
+
+What the sandbox guarantees (in `Default` and `AcceptEdits` modes):
+
+- File-system containment: reads only from an allowlist of roots, writes
+  only to the workspace, `$TMPDIR`, and toolchain cache subdirectories.
+  This includes writes through symlinks and `.git/` (see below).
+- No access to harness secrets: API keys and tokens are never passed into
+  the child environment, and credential paths under `$HOME` are not
+  readable.
+- No ambient authority: no SSH agent, no Docker socket, no Apple Events /
+  LaunchServices, and no outbound network by default.
+- No code persistence outside the workspace: toolchain homes are not
+  writable except for cache subdirectories.
+
+What it does not guarantee:
+
+- Data egress when the operator opts in to outbound network: with network
+  allowed, any file the sandbox permits reading (including workspace
+  `.env` files) can be sent out. Network is therefore denied by default.
+- Protection against kernel exploits, same-user malware outside the bash
+  tool, or prompt injection itself. The sandbox contains what a command
+  can *do*, not what the model is *asked* to do.
+- Anything in `BypassPermissions` mode, which intentionally opts out of
+  both the static check and the sandbox.
+
 ## Scope and non-goals
 
 In scope:
@@ -27,7 +53,9 @@ In scope:
 Out of scope (unchanged):
 
 - The internal fixed-argv `git` invocations in `crates/core`
-  (`memory.rs`, `context.rs`) — trusted, no model-supplied argv.
+  (`memory.rs`, `context.rs`) — trusted, no model-supplied argv. They are
+  hardened with safe-config flags as defense in depth (see "Harness git
+  calls" below), but they are not sandboxed.
 - File tools (`file_read`, `file_write`, `file_edit`, `glob`, `grep`),
   which already canonicalize through `resolve_path` in
   `crates/tools/src/lib.rs`. The OS sandbox complements them; it does not
@@ -45,7 +73,9 @@ One enforcement point, applied in `BashTool::execute` after the existing
 
 1. Permission prompt (classifier valve, unchanged).
 2. Static containment check `check_bash_paths` (unchanged).
-3. **OS sandbox launch** (new).
+3. **OS sandbox launch** (new): generate the profile/ruleset from
+   `ctx.working_dir` and the environment allowlist, set the child
+   environment from an explicit allowlist, and spawn under the sandbox.
 4. Spawn, timeout, and process-group kill (unchanged mechanics).
 
 The sandbox wraps the same `bash -c <command>` invocation with
@@ -53,31 +83,126 @@ The sandbox wraps the same `bash -c <command>` invocation with
 group; on macOS the wrapper process must keep `process_group(0)` so the
 kill reaches the whole tree.
 
+### Reads: allowlist, not denylist
+
+Both platforms deny `$HOME` reads by default and allow only named roots:
+
+- The canonicalized working directory (read+write).
+- System roots, read-only: `/usr`, `/lib*`, `/bin`, `/etc`, `/System`,
+  `/Library` (macOS).
+- `$TMPDIR` (read+write).
+- Toolchain cache subdirectories only (see "Toolchain homes").
+
+Everything else under `$HOME` — `~/.ssh`, `~/.aws`, `~/.kube`,
+`~/.config/gh`, `~/.docker/config.json`, `~/.netrc`, `~/.npmrc`, other
+projects' `.env` files — is not readable. Landlock fits this naturally:
+it only adds allow rules, so `$HOME` simply gets no rule. On macOS the
+SBPL profile denies `file-read*` for `$HOME` first, then allows the named
+subpaths (later rules override earlier ones).
+
+### Toolchain homes: cache subdirectories only
+
+Write access to `$CARGO_HOME` or `$RUSTUP_HOME` in full would hand the
+sandbox a persistence primitive: `~/.cargo/bin` is on `PATH` and
+`$CARGO_HOME/config.toml` is read by every future cargo invocation, and
+`$RUSTUP_HOME` holds the toolchain binaries themselves. Allow
+read+write only to the cache subdirectories (`$CARGO_HOME/registry`,
+`$CARGO_HOME/git`); the rest of both homes is read-only.
+
+### `.git/` and harness git calls
+
+A sandboxed command writing `.git/config` (inside the workspace) could set
+`core.fsmonitor` to a script, which the harness's unsandboxed
+`git status --short` (`crates/core/src/context.rs:38`) would then execute.
+Two independent fixes, both required:
+
+1. The sandbox denies writes to `<working_dir>/.git/` (and any nested
+   `.git/` under the workspace). The harness's git calls are read-only
+   (`status`, `log`, `rev-parse`), so this costs nothing.
+2. Every harness git invocation in `crates/core` runs with hardened
+   safe-config flags: `-c core.fsmonitor= -c core.hooksPath=/dev/null
+   -c protocol.ext.allow=never`. This also protects against a
+   pre-existing poisoned `.git/config` in a cloned repository, which the
+   sandbox cannot prevent.
+
+The same principle applies to anything else the harness or the user's own
+tools run later from workspace files: if it executes content from the
+workspace without a trust boundary, it needs its own safe-config or
+sandbox treatment, and that is a follow-up audit item.
+
+### Sockets and IPC
+
+- Deny by default. Unset `SSH_AUTH_SOCK` (and `GPG_TTY`/`GNUPGHOME`
+  agent access) in the child environment; the SSH agent holds keys and
+  `/var/run/docker.sock` is effectively root.
+- macOS: deny `mach-lookup` except a minimal allowlist of system services
+  needed by the shell and toolchains. No Apple Events, no LaunchServices
+  — this blocks `osascript -e 'do shell script …'` and `open -a Terminal`
+  from delegating execution outside the sandbox.
+- Linux: Landlock does not govern `connect()` to pathname sockets. Add a
+  seccomp-bpf filter in the `pre_exec` hook denying `connect()` to
+  `AF_UNIX` except for paths under `$TMPDIR`. This is a companion filter,
+  not a replacement for Landlock.
+- Known limitation to verify empirically in phase 1: `sandbox-exec`
+  historically does not restrict `AF_UNIX` connect by path. If the
+  docker-socket test cannot be made to fail inside `sandbox-exec`, that
+  is a documented phase-1 gap (mitigated by unsetting `SSH_AUTH_SOCK` and
+  by the socket-file read denial) and a motivation for the stricter
+  phase-3 mechanism.
+
+### Environment: allowlist, never inherit
+
+`bash.rs` currently inherits the full process environment (no
+`env_clear`), and `Config::resolve_api_key` reads `OPENAI_API_KEY` /
+`RUSTY_API_KEY` from it (`crates/core/src/config.rs:408`). The child
+environment is built with `env_clear()` plus an explicit allowlist:
+
+- Identity/locale: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`,
+  `LANG`, `LC_*`, `PWD`.
+- Runtime: `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`.
+- Network proxies (only): `http_proxy`, `https_proxy`, `HTTP_PROXY`,
+  `HTTPS_PROXY`, `no_proxy`, `NO_PROXY`.
+
+Everything else is dropped — in particular no `*API_KEY`, `*TOKEN`, or
+`*SECRET` variables, and no `GIT_*` variables (which can redirect ssh or
+config loading). This decides the previous open question on environment
+passthrough: allowlist, not inherit-and-scrub.
+
+### Network
+
+Denied by default. Cargo/git workflows that need the network opt in with
+a setting (`sandbox.network: allow`). With network allowed, the sandbox
+guarantees file-system and IPC containment only, not data egress — see
+the threat model.
+
 ### macOS — `sandbox-exec` with a generated SBPL profile
 
-- Generate the profile at runtime from `ctx.working_dir` and environment
-  cache directories (`$TMPDIR`, `$CARGO_HOME`, `$RUSTUP_HOME` when set).
-  No static profile file: allowed roots are machine- and session-specific.
-- Deny `file-write*` outside: the canonicalized working directory,
-  `$TMPDIR`, and the cargo/rustup cache directories.
-- Deny `file-read*` for sensitive roots (credential and key material:
-  `~/.ssh`, `~/.gnupg`, cloud credential files, the Rusty credentials
-  store). Reads of other system paths needed by toolchains stay allowed.
-- Allow `process-exec*`, `process-fork`, and Mach/IPC needed by the shell
-  and common tools. Network policy: see open questions.
-- Failure to locate `sandbox-exec` or to generate the profile is a hard
-  error (see fail-closed below).
+- Generate the profile at runtime from `ctx.working_dir` and the
+  environment allowlist. No static profile file: allowed roots are
+  machine- and session-specific.
+- Apply the read allowlist, cache-only toolchain writes, `.git/` write
+  denial, mach-lookup restriction, and network denial described above.
+- Note: `sandbox-exec` is deprecated by Apple and could disappear. Phase 1
+  uses it because it is the only unprivileged per-process mechanism
+  available today; its deprecation is tracked as a risk, and phase 3
+  (a stricter mechanism such as a dedicated launcher) should be planned
+  before Apple removes it.
 
-### Linux — Landlock (unprivileged)
+### Linux — Landlock plus seccomp-bpf
 
-- Apply a Landlock ruleset from a `pre_exec` hook on the `tokio::process::Command`,
-  so the restriction is in place before `execve` and no wrapper process is
-  needed.
-- Rules: working directory read+write; system roots (`/usr`, `/lib*`,
-  `/bin`, `/etc`) read-only; `$TMPDIR`, `$CARGO_HOME`, `$RUSTUP_HOME`
-  read+write; home directory read-only (config files, no writes).
-- Requires kernel Landlock ABI >= 1 (Linux 5.13+). Probe the ABI at
-  startup; if unavailable, fail closed (below).
+- Apply a Landlock ruleset from a `pre_exec` hook on the
+  `tokio::process::Command`, so the restriction is in place before
+  `execve` and no wrapper process is needed.
+- Require Landlock ABI >= 3, so `truncate` is covered (ABI 1 left it
+  out).
+- Rules: working directory read+write; system roots read-only; `$TMPDIR`
+  read+write; toolchain cache subdirectories read+write, the rest of
+  `$CARGO_HOME`/`$RUSTUP_HOME` read-only; `.git/` write-denied (a
+  read-only rule for the `.git` subtree added after the workspace rule,
+  since Landlock evaluates the most specific rule first); no rule for
+  `$HOME` itself.
+- Companion seccomp-bpf filter for `AF_UNIX` `connect()` (see "Sockets
+  and IPC"). Probe the Landlock ABI at startup; if < 3, fail closed.
 - `bubblewrap` was considered for a stricter optional mode (mount
   namespace, hidden home) but needs user namespaces, which containers and
   hardened hosts may disable. Deferred to a later phase.
@@ -88,9 +213,9 @@ Out of scope for this spec. Until a mechanism is chosen, non-Bypass modes
 fail closed with a clear "sandbox unavailable on this platform" error
 rather than executing unsandboxed.
 
-## Fail-closed policy
+### Fail-closed policy
 
-Sandbox setup failure — missing `sandbox-exec`, unsupported Landlock ABI,
+Sandbox setup failure — missing `sandbox-exec`, Landlock ABI < 3,
 profile/ruleset generation error, or any sandbox API error — must return a
 `Tool` error from `BashTool::execute` and **not** fall back to an
 unsandboxed spawn. The error should name the mechanism and the platform so
@@ -100,30 +225,43 @@ degradation is the exact failure mode this design exists to remove.
 ## Testing plan
 
 Integration tests in `crates/tools` (unix-gated, run on the macOS and
-Linux CI runners):
+Linux CI runners), one set per must-address item:
 
-- Write outside the workspace denied, including via redirect, `cd`, and a
-  symlink final component (dangling and live).
-- Read of a sensitive file outside the workspace denied.
-- Glob expansion to an outside symlink denied (`cat s*`).
-- In-workspace work still succeeds: `cargo check`, writing a build
-  artifact under the workspace, reading toolchains from system roots.
-- Unit tests for profile/ruleset generation as pure functions over a
-  given working directory and environment.
+1. **Harness git / `.git/`:** a sandboxed command cannot write
+   `.git/config` (including via symlink); a poisoned `core.fsmonitor` in
+   a fixture repo does not execute under the harness's git calls.
+2. **Toolchain homes:** writing `$CARGO_HOME/bin/…` or
+   `$RUSTUP_HOME/toolchains/…` is denied; writing under
+   `$CARGO_HOME/registry` succeeds.
+3. **Read allowlist:** reading `~/.aws/credentials` or another project's
+   `.env` is denied; reading a workspace file and a toolchain cache file
+   succeeds; a `HOME`-relative read outside the allowlist is denied.
+4. **Sockets and IPC:** `osascript -e 'do shell script …'` and
+   `open -a Terminal` fail (macOS); connecting to a unix socket outside
+   `$TMPDIR` fails (Linux); `ssh-add -l` fails because `SSH_AUTH_SOCK`
+   is unset; a docker-socket connect fails (or is recorded as the
+   documented phase-1 gap if `sandbox-exec` cannot enforce it).
+5. **Environment:** `env` inside the sandbox shows no `*API_KEY`,
+   `*TOKEN`, or `*SECRET` variables and only the allowlisted names.
+6. **Network:** outbound `curl` fails by default and succeeds with
+   `sandbox.network: allow`.
+7. Regression: in-workspace `cargo check` and a build writing into the
+   workspace still succeed; timeout/cancel still kill the process group.
+8. Unit tests for profile/ruleset generation as pure functions over a
+   given working directory and environment.
 
 ## Phasing
 
-1. macOS `sandbox-exec` (primary development machines).
-2. Linux Landlock.
-3. Optional: `bubblewrap` strict mode; Windows mechanism evaluation.
+1. macOS `sandbox-exec`.
+2. Linux Landlock + seccomp-bpf.
+3. Optional: `bubblewrap` strict mode; Windows mechanism evaluation;
+   audit of harness/user tools that execute workspace content.
 
-## Open questions for review
+## Resolved questions
 
-1. **Network policy:** allow outbound by default (cargo/git need it) or
-   deny-by-default with an opt-in setting?
-2. **Home allowlist scope:** which home subdirectories beyond cargo/rustup
-   caches need read or write access for common workflows?
-3. Confirm `AcceptEdits` is sandboxed the same as `Default` (recommended:
-   yes — sandboxing is orthogonal to edit approval).
-4. Environment passthrough: should proxy variables (`http_proxy` etc.)
-   be inherited inside the sandbox?
+1. **Network:** deny by default, opt-in setting. (Decided.)
+2. **Home allowlist:** `$HOME` denied by default; only the named roots in
+   "Reads: allowlist, not denylist". (Decided.)
+3. **AcceptEdits:** sandboxed the same as `Default`. (Decided — sandboxing
+   is orthogonal to edit approval.)
+4. **Environment:** explicit allowlist via `env_clear()`. (Decided.)
