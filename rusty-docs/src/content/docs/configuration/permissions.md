@@ -71,11 +71,12 @@ The bash tool uses `classify_bash_command()` to decide whether a command is read
 
 These run without asking. Outside bypass mode, the check for paths outside the working directory still applies to them.
 
-- `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `diff`, `stat`, `du`, `tree`, `pwd`, `which`, `whoami`, `date`, `uname`
-- `find` without `-exec` or `-ok`, `sed` without `-i` or `w`, `sort` without `-o`
-- `git status`, `git log`, `git diff`, `git show`, `git branch`, `git blame` and other git read commands
-- `cargo check`, `cargo test`, `cargo clippy`, `cargo tree`, `cargo fmt --check`
-- `npm list`, `npm view`, `pip list`, `pip show`, `docker ps`, `docker logs`
+- `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `diff`, `stat`, `du`, `pwd`, `which`, `whoami`, `date`, `uname`
+- `find` without `-exec`, `-ok`, `-delete`, `-fprint` or `-fls`; `sed` without `-i` or `w`; `sort` without `-o`; `tree` without `-o`; `uniq` without an output file
+- `git status`, `git log`, `git diff`, `git show`, `git blame` and other git read commands, as long as they have no `--output` option
+- `git branch` and `git tag` in their listing forms (`-a`, `-v`, `--list`, `--contains` and so on), and `git remote` bare, with `-v`, `show` or `get-url`
+- `cargo tree`, `cargo metadata`, `cargo version`, `cargo search`, `cargo locate-project`, `cargo verify-project`, `cargo fmt --check`
+- `npm list`, `npm view`, a bare `npm version`, `npm config list`, `pip list`, `pip show`, `docker ps`, `docker logs`
 - Pipelines and chains (`|`, `&&`, `;`) where every command is read-only
 
 ### Commands That Ask
@@ -83,8 +84,10 @@ These run without asking. Outside bypass mode, the check for paths outside the w
 These need approval in `default` and `accept-edits` mode:
 
 - `git commit`, `git push`, `git checkout`, and any git command with `-C`, `--git-dir` or `--work-tree`
+- `git diff --output=…` and other git commands with `--output`, `git archive`, and creating, renaming or deleting branches, tags and remotes
 - `rm`, `mv`, `cp`, `mkdir`, `touch`
-- `cargo build`, `cargo run`, `npm install`, `npm test`, `pip install`
+- `cargo check`, `cargo clippy`, `cargo test`, `cargo doc`, `cargo build`, `cargo run`: compiling runs the project's build scripts and proc macros, which is project code
+- `npx`, `npm install`, `npm test`, `npm version <x>`, `npm config get`/`set`, `pip install`
 - `curl`, `ssh`, `python`, `node`, and anything else not on the read-only list
 - `env`, `printenv`, `eval`, `source`, `xargs`, `tee`
 - Any command with a redirect (`>`), a heredoc, command substitution (`$(...)`, backticks), globs, variables or `..`

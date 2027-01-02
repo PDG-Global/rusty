@@ -25,13 +25,11 @@ Rusty 会对 bash 命令进行分类，以自动判定权限要求。
 
 这些命令无需询问即可运行：
 
-**文件检查：** `ls`、`cat`、`head`、`tail`、`wc`、`grep`、`rg`、`file`、`stat`、`du`、`tree`、`diff`、`find`（不带 `-exec`/`-ok`）、`sed`（不带 `-i`）
+**文件检查：** `ls`、`cat`、`head`、`tail`、`wc`、`grep`、`rg`、`file`、`stat`、`du`、`diff`、`tree`（不带 `-o`）、`find`（不带 `-exec`、`-ok`、`-delete`、`-fprint` 或 `-fls`）、`sed`（不带 `-i`）
 
-**Git 读操作：** `git status`、`git log`、`git diff`、`git show`、`git branch`、`git remote`、`git blame`
+**Git 读操作：** `git status`、`git log`、`git diff`、`git show` 和 `git blame`（不带 `--output`）；列出用法的 `git branch` 和 `git tag`；`git remote`、`git remote -v`、`git remote show` 和 `git remote get-url`
 
-**构建与测试：** `cargo check`、`cargo test`、`cargo clippy`、`cargo fmt --check`
-
-**包信息：** `npm list`、`cargo tree`、`pip list`、`pip show`
+**项目信息：** `cargo tree`、`cargo metadata`、`cargo fmt --check`、`npm list`、`npm view`、`npm config list`、`pip list`、`pip show`
 
 **系统信息：** `uname`、`whoami`、`pwd`、`which`、`date`
 
@@ -43,7 +41,9 @@ Rusty 会对 bash 命令进行分类，以自动判定权限要求。
 
 **文件操作：** `rm`、`mv`、`cp`、`chmod`、`chown`、`mkdir`、`touch`
 
-**构建、测试与包管理：** `cargo build`、`cargo run`、`npm test`、`npm install`、`pip install`、`cargo install`
+**构建、测试与包管理：** `cargo check`、`cargo clippy`、`cargo test`、`cargo build`、`cargo run`、`npm test`、`npm install`、`npx`、`pip install`、`cargo install`。编译项目的命令会运行项目的构建脚本和宏，因此和其他代码一样需要询问。
+
+**通过选项写入：** `git diff --output`、`git archive`、创建或删除分支、标签和远程仓库、`npm version <x>`、`npm config set`
 
 **执行：** `ssh`、`curl`、`wget`、`python`、`node`、`env`、`eval`、`source`、`xargs`
 

@@ -71,11 +71,12 @@ bash 工具使用 `classify_bash_command()` 判断命令是否只读。无法识
 
 这些命令无需询问即可运行。在 bypass 以外的模式下，仍会对它们进行工作目录外路径的检查。
 
-- `ls`、`cat`、`head`、`tail`、`wc`、`grep`、`rg`、`diff`、`stat`、`du`、`tree`、`pwd`、`which`、`whoami`、`date`、`uname`
-- 不带 `-exec` 或 `-ok` 的 `find`，不带 `-i` 或 `w` 的 `sed`，不带 `-o` 的 `sort`
-- `git status`、`git log`、`git diff`、`git show`、`git branch`、`git blame` 及其他 git 读取命令
-- `cargo check`、`cargo test`、`cargo clippy`、`cargo tree`、`cargo fmt --check`
-- `npm list`、`npm view`、`pip list`、`pip show`、`docker ps`、`docker logs`
+- `ls`、`cat`、`head`、`tail`、`wc`、`grep`、`rg`、`diff`、`stat`、`du`、`pwd`、`which`、`whoami`、`date`、`uname`
+- 不带 `-exec`、`-ok`、`-delete`、`-fprint` 或 `-fls` 的 `find`；不带 `-i` 或 `w` 的 `sed`；不带 `-o` 的 `sort`；不带 `-o` 的 `tree`；不指定输出文件的 `uniq`
+- `git status`、`git log`、`git diff`、`git show`、`git blame` 及其他 git 读取命令，前提是不带 `--output` 选项
+- 列出用法的 `git branch` 和 `git tag`（`-a`、`-v`、`--list`、`--contains` 等），以及不带参数、带 `-v`、`show` 或 `get-url` 的 `git remote`
+- `cargo tree`、`cargo metadata`、`cargo version`、`cargo search`、`cargo locate-project`、`cargo verify-project`、`cargo fmt --check`
+- `npm list`、`npm view`、不带参数的 `npm version`、`npm config list`、`pip list`、`pip show`、`docker ps`、`docker logs`
 - 每个命令都是只读的管道和命令链（`|`、`&&`、`;`）
 
 ### 需要询问的命令
@@ -83,8 +84,10 @@ bash 工具使用 `classify_bash_command()` 判断命令是否只读。无法识
 在 `default` 和 `accept-edits` 模式下，这些命令需要批准：
 
 - `git commit`、`git push`、`git checkout`，以及任何带 `-C`、`--git-dir` 或 `--work-tree` 的 git 命令
+- `git diff --output=…` 等带 `--output` 的 git 命令、`git archive`，以及创建、重命名或删除分支、标签和远程仓库
 - `rm`、`mv`、`cp`、`mkdir`、`touch`
-- `cargo build`、`cargo run`、`npm install`、`npm test`、`pip install`
+- `cargo check`、`cargo clippy`、`cargo test`、`cargo doc`、`cargo build`、`cargo run`：编译会运行项目的构建脚本和过程宏，这些都是项目代码
+- `npx`、`npm install`、`npm test`、`npm version <x>`、`npm config get`/`set`、`pip install`
 - `curl`、`ssh`、`python`、`node`，以及其他不在只读列表中的命令
 - `env`、`printenv`、`eval`、`source`、`xargs`、`tee`
 - 任何包含重定向（`>`）、heredoc、命令替换（`$(...)`、反引号）、通配符、变量或 `..` 的命令

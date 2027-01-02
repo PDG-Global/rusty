@@ -25,13 +25,11 @@ Rusty classifies bash commands to determine permission requirements automaticall
 
 These commands run without asking:
 
-**File inspection:** `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `file`, `stat`, `du`, `tree`, `diff`, `find` (without `-exec`/`-ok`), `sed` (without `-i`)
+**File inspection:** `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `file`, `stat`, `du`, `diff`, `tree` (without `-o`), `find` (without `-exec`, `-ok`, `-delete`, `-fprint` or `-fls`), `sed` (without `-i`)
 
-**Git read operations:** `git status`, `git log`, `git diff`, `git show`, `git branch`, `git remote`, `git blame`
+**Git read operations:** `git status`, `git log`, `git diff`, `git show` and `git blame` (without `--output`); `git branch` and `git tag` when listing; `git remote`, `git remote -v`, `git remote show` and `git remote get-url`
 
-**Build and test:** `cargo check`, `cargo test`, `cargo clippy`, `cargo fmt --check`
-
-**Package info:** `npm list`, `cargo tree`, `pip list`, `pip show`
+**Project info:** `cargo tree`, `cargo metadata`, `cargo fmt --check`, `npm list`, `npm view`, `npm config list`, `pip list`, `pip show`
 
 **System info:** `uname`, `whoami`, `pwd`, `which`, `date`
 
@@ -43,7 +41,9 @@ These commands ask first in `default` and `accept-edits` mode:
 
 **File operations:** `rm`, `mv`, `cp`, `chmod`, `chown`, `mkdir`, `touch`
 
-**Build, test and packages:** `cargo build`, `cargo run`, `npm test`, `npm install`, `pip install`, `cargo install`
+**Build, test and packages:** `cargo check`, `cargo clippy`, `cargo test`, `cargo build`, `cargo run`, `npm test`, `npm install`, `npx`, `pip install`, `cargo install`. Commands that compile a project run its build scripts and macros, so they ask like any other code.
+
+**Writes through options:** `git diff --output`, `git archive`, creating or deleting branches, tags and remotes, `npm version <x>`, `npm config set`
 
 **Execution:** `ssh`, `curl`, `wget`, `python`, `node`, `env`, `eval`, `source`, `xargs`
 
