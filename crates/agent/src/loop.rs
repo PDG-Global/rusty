@@ -2360,13 +2360,13 @@ fn asks_user_question(text: &str) -> bool {
     patterns.iter().any(|p| tail_lower.contains(p))
 }
 
-/// Normalize a tool name from the model to match our registered tools.
-/// Handles case differences and common aliases (e.g. Claude-style `read` → `file_read`).
 /// Tokens for `chars` characters of streamed output, at about four a token.
 fn estimate_output_tokens(chars: usize) -> u32 {
     u32::try_from(chars.div_ceil(4)).unwrap_or(u32::MAX)
 }
 
+/// Normalize a tool name from the model to match our registered tools.
+/// Handles case differences and common aliases (e.g. Claude-style `read` → `file_read`).
 fn normalize_tool_name(name: &str) -> String {
     let lower = name.trim().to_lowercase();
     match lower.as_str() {
