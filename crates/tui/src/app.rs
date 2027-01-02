@@ -2135,22 +2135,17 @@ impl AppState {
                     self.thinking_expanded = !self.thinking_expanded;
                     self.needs_redraw = true;
                 }
+            // Expand or collapse all tool output. ctrl+t works in every
+            // terminal; ctrl+shift+e is kept for terminals that report it.
+            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.confirming_exit = false;
+                self.toggle_all_tool_blocks();
+                self.needs_redraw = true;
+            }
             KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL)
                 && key.modifiers.contains(KeyModifiers::SHIFT) => {
-                    // Toggle all tool blocks expand/collapse
                     self.confirming_exit = false;
-                    let any_collapsed = self.messages.iter().any(|m|
-                        m.tool_blocks.iter().any(|b| !b.is_expanded)
-                    );
-                    for msg in &mut self.messages {
-                        for block in &mut msg.tool_blocks {
-                            block.is_expanded = any_collapsed;
-                        }
-                    }
-                    // Also toggle streaming tool blocks
-                    for block in &mut self.streaming_tool_blocks {
-                        block.is_expanded = any_collapsed;
-                    }
+                    self.toggle_all_tool_blocks();
                     self.needs_redraw = true;
                 }
             KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -2828,6 +2823,24 @@ impl AppState {
         self.needs_redraw = true;
     }
 
+    /// Expand every tool block if any is collapsed, otherwise collapse them all.
+    fn toggle_all_tool_blocks(&mut self) {
+        let any_collapsed = self
+            .messages
+            .iter()
+            .flat_map(|m| m.tool_blocks.iter())
+            .chain(self.streaming_tool_blocks.iter())
+            .any(|b| !b.is_expanded);
+        for msg in &mut self.messages {
+            for block in &mut msg.tool_blocks {
+                block.is_expanded = any_collapsed;
+            }
+        }
+        for block in &mut self.streaming_tool_blocks {
+            block.is_expanded = any_collapsed;
+        }
+    }
+
     /// Toggle expand/collapse of the last tool block in the most recent assistant message.
     fn toggle_nearest_tool_block(&mut self) {
         // Find the last assistant message with tool blocks
@@ -3260,6 +3273,29 @@ fn rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ctrl_t_expands_and_collapses_all_tool_output() {
+        use super::*;
+        let block = |id| ToolBlock {
+            id,
+            name: "bash".into(),
+            display_label: "Bash(ls)".into(),
+            status: ToolStatus::Success,
+            summary: String::new(),
+            full_output: "a".into(),
+            is_expanded: false,
+        };
+        let mut s = AppState::default();
+        s.messages.push(ChatMessage { role: MessageRole::Assistant, content: String::new(), tool_blocks: vec![block(0), block(1)], footer: None });
+        s.streaming_tool_blocks.push(block(2));
+        let ctrl_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        s.handle_key(ctrl_t);
+        assert!(s.messages[0].tool_blocks.iter().all(|b| b.is_expanded));
+        assert!(s.streaming_tool_blocks[0].is_expanded);
+        s.handle_key(ctrl_t);
+        assert!(s.messages[0].tool_blocks.iter().all(|b| !b.is_expanded));
+    }
+
     #[test]
     fn git_head_parsing() {
         use super::parse_git_head;
