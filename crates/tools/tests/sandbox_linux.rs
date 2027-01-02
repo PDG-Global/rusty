@@ -154,8 +154,8 @@ fn toolchain_home_caches_read_only() {
         cargo_home.clone().into_os_string(),
     ));
 
-    let mut plan = f.plan(NetworkPolicy::Denied);
-    plan.child_env = rusty_core::sandbox::filter_child_env(&env);
+    // The plan must be built from the same env: the roots come from it.
+    let plan = build_plan(&f.work, &env, NetworkPolicy::Denied);
     let read = f.run(
         plan.clone(),
         &format!(
@@ -251,7 +251,7 @@ fn outbound_fetch_fails_when_network_denied() {
 fn proc_visibility_bounds_other_process_reads() {
     let f = fixtures();
     // A helper process outside the sandbox whose environment carries a
-    // marker: same user, so only the /proc policy can keep it private.
+    // marker: same user, not a descendant of the sandboxed shell.
     let helper = Command::new("bash")
         .arg("-c")
         .arg("sleep 30")
@@ -261,25 +261,46 @@ fn proc_visibility_bounds_other_process_reads() {
     let pid = helper.id();
     let script = format!("cat /proc/{pid}/environ");
 
-    let whole = f.run(f.plan(NetworkPolicy::Denied), &script);
-    // WholeTree: readable today — this is the documented /proc gap for
-    // same-user processes; credential stores that keep secrets out of
-    // environments are unaffected.
-    assert!(whole.status.success(), "{}", out_text(&whole));
-    assert!(out_text(&whole).contains("PROBE_MARKER=probe-1234"));
-
+    // SelfAndFiles: the other process's environ is unreachable at the
+    // Landlock layer, whatever the kernel's ptrace policy would allow.
     let mut strict = f.plan(NetworkPolicy::Denied);
     strict.proc_visibility = ProcVisibility::SelfAndFiles;
     let hidden = f.run(strict, &script);
     assert!(!hidden.status.success(), "{}", out_text(&hidden));
 
-    // SelfAndFiles still grants the sandboxed shell its own pid's tree.
-    // (`$$` is the shell's own pid; commands it spawns have their own
-    // pids and are covered only by the fixed file list.)
+    // ... while the sandboxed shell's own pid tree stays readable
+    // (`$$` is the shell's pid; its status file is not ptrace-gated).
     let mut strict = f.plan(NetworkPolicy::Denied);
     strict.proc_visibility = ProcVisibility::SelfAndFiles;
-    let self_read = f.run(strict, "cat /proc/$$/environ");
-    assert!(self_read.status.success(), "{}", out_text(&self_read));
+    let own_tree = f.run(strict, "cat /proc/$$/status");
+    assert!(own_tree.status.success(), "{}", out_text(&own_tree));
+    assert!(
+        out_text(&own_tree).contains("Name:"),
+        "{}",
+        out_text(&own_tree)
+    );
+
+    // The documented strict-mode cost: a subshell forks (a bare single
+    // command is exec'd in the shell's own pid), and the spawned
+    // command's own pid is outside the granted tree, so its own
+    // /proc/self is denied. Under WholeTree the same read works — that is
+    // the compatibility the default buys.
+    let mut strict = f.plan(NetworkPolicy::Denied);
+    strict.proc_visibility = ProcVisibility::SelfAndFiles;
+    let grandchild = f.run(strict, "(cat /proc/self/environ)");
+    assert!(!grandchild.status.success(), "{}", out_text(&grandchild));
+    let whole_grandchild = f.run(f.plan(NetworkPolicy::Denied), "(cat /proc/self/environ)");
+    assert!(
+        whole_grandchild.status.success(),
+        "{}",
+        out_text(&whole_grandchild)
+    );
+
+    // WholeTree: whether another same-user process's environ is readable
+    // is the kernel's ptrace policy (Yama-family restrictions deny it for
+    // non-ancestors — observed on the CI runner; permissive kernels allow
+    // it, which is the documented WholeTree gap). That read is therefore
+    // deliberately not asserted here.
 
     let mut helper = helper;
     let _ = helper.kill();
