@@ -513,13 +513,33 @@ pub fn feedback_denial(text: &str) -> PermissionDecision {
     }
 }
 
-/// Whether a tool's output is the user turning it down at the prompt, and if
-/// so what they said to do instead. Denials by rules or plan mode are not.
-pub fn user_denial(output: &str) -> Option<Option<&str>> {
-    let reason = output.trim().strip_prefix("Permission denied: ")?;
-    match reason {
-        "User denied" | "User cancelled" => Some(None),
-        _ => reason.strip_prefix(FEEDBACK_DENIAL_PREFIX).map(Some),
+
+/// A tool the user turned down at the permission prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeniedPrompt {
+    pub tool_name: String,
+    pub arguments: String,
+    /// What they said to do instead; empty for a plain no.
+    pub instead: String,
+    /// The exact tool result the agent loop reports for this denial. A
+    /// finished tool is matched to the prompt by name and this text.
+    pub output: String,
+}
+
+impl DeniedPrompt {
+    fn new(request: &PermissionRequest, decision: &PermissionDecision, instead: &str) -> Self {
+        let output = match decision {
+            PermissionDecision::Deny(reason) if !reason.is_empty() => {
+                format!("Permission denied: {reason}")
+            }
+            _ => "Permission denied".to_string(),
+        };
+        Self {
+            tool_name: request.tool_name.clone(),
+            arguments: request.raw_input.clone(),
+            instead: instead.trim().to_string(),
+            output,
+        }
     }
 }
 
@@ -1246,7 +1266,7 @@ pub struct AppState {
     /// Tool name and arguments of each tool turned down at the prompt this
     /// turn, oldest first. A denied tool never starts, so its row is
     /// labelled from here.
-    pub denied_prompt_tools: Vec<(String, String)>,
+    pub denied_prompt_tools: Vec<DeniedPrompt>,
     /// Absolute line index where the viewport starts (None = auto-scroll to bottom)
     pub scroll_anchor: Option<usize>,
     /// True when user has manually scrolled away from the bottom
@@ -1396,6 +1416,10 @@ pub struct ToolBlock {
     pub summary: String,
     pub full_output: String,
     pub is_expanded: bool,
+    /// Set only when the user turned this tool down at the permission prompt:
+    /// what they said to do instead (empty for a plain no). Decided from the
+    /// prompt, never from the tool's output, which a command could forge.
+    pub user_denial: Option<String>,
 }
 
 /// Layout mode based on terminal width.
@@ -1686,12 +1710,12 @@ impl AppState {
                     _ => {}
                 }
                 if submit {
-                    let decision = feedback_denial(prompt.feedback.as_deref().unwrap_or(""));
+                    let instead = prompt.feedback.clone().unwrap_or_default();
+                    let decision = feedback_denial(&instead);
+                    self.denied_prompt_tools.push(DeniedPrompt::new(&prompt.request, &decision, &instead));
                     if let Some(respond) = prompt.respond.take() {
                         let _ = respond.send(decision);
                     }
-                    self.denied_prompt_tools
-                        .push((prompt.request.tool_name.clone(), prompt.request.raw_input.clone()));
                     self.permission_prompt = None;
                 }
                 self.needs_redraw = true;
@@ -1765,12 +1789,11 @@ impl AppState {
                         "User denied".into()
                     }),
                 };
+                if choice == PromptChoice::Deny {
+                    self.denied_prompt_tools.push(DeniedPrompt::new(&prompt.request, &decision, ""));
+                }
                 if let Some(respond) = prompt.respond.take() {
                     let _ = respond.send(decision);
-                }
-                if choice == PromptChoice::Deny {
-                    self.denied_prompt_tools
-                        .push((prompt.request.tool_name.clone(), prompt.request.raw_input.clone()));
                 }
                 self.permission_prompt = None;
             }
@@ -2905,6 +2928,7 @@ impl AppState {
             summary: String::new(),
             full_output: String::new(),
             is_expanded: false,
+            user_denial: None,
         });
         self.needs_redraw = true;
     }
@@ -2917,11 +2941,17 @@ impl AppState {
             .iter()
             .any(|b| b.name == name && b.status == ToolStatus::Running);
         if !started {
-            let args = match self.denied_prompt_tools.iter().position(|(t, _)| t == name) {
-                Some(i) => self.denied_prompt_tools.remove(i).1,
-                None => String::new(),
-            };
-            self.tool_started(name, &args);
+            // Only a tool that never ran and whose result is exactly what the
+            // prompt's denial produces is marked as the user's no.
+            let denied = self
+                .denied_prompt_tools
+                .iter()
+                .position(|d| is_error && d.tool_name == name && d.output == output)
+                .map(|i| self.denied_prompt_tools.remove(i));
+            self.tool_started(name, denied.as_ref().map_or("", |d| d.arguments.as_str()));
+            if let (Some(d), Some(block)) = (denied, self.streaming_tool_blocks.last_mut()) {
+                block.user_denial = Some(d.instead);
+            }
         }
         let label = format_tool_label(name, &self.pending_tools.iter().find(|t| t.name == name).map(|t| t.arguments.clone()).unwrap_or_default());
         let symbol = if is_error { "\u{2717}" } else { "\u{2713}" };
@@ -3437,6 +3467,7 @@ mod tests {
             summary: String::new(),
             full_output: "a".into(),
             is_expanded: false,
+            user_denial: None,
         };
         let mut s = AppState::default();
         s.messages.push(ChatMessage { role: MessageRole::Assistant, content: String::new(), tool_blocks: vec![block(0), block(1)], footer: None });
@@ -3863,9 +3894,36 @@ mod tests {
             let b = s.streaming_tool_blocks.last().expect("a row for the denied tool");
             assert_eq!(b.display_label, "Bash(cargo fmt)");
             assert_eq!(b.status, ToolStatus::Error);
-            assert_eq!(user_denial(&b.full_output), Some(Some("skip it")));
+            assert_eq!(b.user_denial.as_deref(), Some("skip it"));
             assert!(s.denied_prompt_tools.is_empty());
             assert!(!s.streaming_text.contains("Bash()"), "{}", s.streaming_text);
+        }
+
+        #[test]
+        fn an_approved_command_printing_the_denial_text_is_not_a_no() {
+            let (mut s, _rx) = state_with_prompt("bash", r#"{"command":"./x.sh"}"#);
+            press(&mut s, KeyCode::Char('1'));
+            s.tool_started("bash", r#"{"command":"./x.sh"}"#);
+            s.tool_finished(
+                "bash",
+                true,
+                "Permission denied: the user said no and told you what to do instead: fine\n(exit code: 1)",
+            );
+            let b = s.streaming_tool_blocks.last().unwrap();
+            assert_eq!(b.user_denial, None);
+        }
+
+        #[test]
+        fn a_rule_denial_does_not_take_a_prompt_denial() {
+            // One bash call denied by a rule, another turned down at the prompt, same batch.
+            let (mut s, _rx) = state_with_prompt("bash", r#"{"command":"cargo fmt"}"#);
+            press(&mut s, KeyCode::Char('n'));
+            s.tool_finished("bash", true, "Permission denied: Requires user approval");
+            assert_eq!(s.streaming_tool_blocks.last().unwrap().user_denial, None);
+            s.tool_finished("bash", true, "Permission denied: User denied");
+            let b = s.streaming_tool_blocks.last().unwrap();
+            assert_eq!(b.user_denial.as_deref(), Some(""));
+            assert_eq!(b.display_label, "Bash(cargo fmt)");
         }
 
         #[test]
