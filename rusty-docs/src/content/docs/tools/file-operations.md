@@ -12,7 +12,7 @@ Read the contents of a file. Supports reading specific line ranges.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `path` | string | Yes | Path to the file (relative to working directory) |
+| `path` | string | Yes | Path to the file (relative to the working directory, or absolute inside it) |
 | `offset` | integer | No | Line number to start reading from (0-based) |
 | `limit` | integer | No | Maximum number of lines to read |
 
@@ -86,7 +86,7 @@ If `old_string` matches multiple locations or is not found, the edit fails with 
 
 ## apply_patch
 
-Apply a unified diff patch. Supports Claude Code-style patch format with fuzzy matching for context lines.
+Create, update and delete several files in one call. The tool takes a single `patch` string in its own patch format (not a plain unified diff).
 
 ### Patch Format
 
@@ -96,6 +96,7 @@ Apply a unified diff patch. Supports Claude Code-style patch format with fuzzy m
 +line 1
 +line 2
 *** Update File: path/to/existing.rs
+@@ -10,3 +10,3 @@
  context line
 -old line
 +new line
@@ -109,18 +110,19 @@ Apply a unified diff patch. Supports Claude Code-style patch format with fuzzy m
 | Section | Description |
 |---------|-------------|
 | `*** Add File` | Create a new file with the specified content |
-| `*** Update File` | Modify an existing file using diff hunks |
+| `*** Update File` | Modify an existing file. Each change is a hunk that starts with an `@@ -start,count +start,count @@` header, followed by context (` `), removed (`-`) and added (`+`) lines. |
 | `*** Delete File` | Remove a file |
 
 ### Fuzzy Matching
 
-When applying updates, the patch tool uses fuzzy matching for context lines. If the exact context is not found, it searches within a 3-line window to find the best match. This makes patches more resilient to minor whitespace or formatting differences.
+When applying updates, lines are compared with whitespace runs collapsed, and if a context or removed line is not at the expected position, the tool looks up to 3 lines away for it. This makes patches more resilient to minor whitespace differences and small line shifts.
 
 ### Example
 
 ```
 *** Begin Patch
 *** Update File: src/lib.rs
+@@ -1,7 +1,7 @@
  use std::io;
 
 -pub fn read_input() -> String {
@@ -136,10 +138,11 @@ When applying updates, the patch tool uses fuzzy matching for context lines. If 
 
 ---
 
-## Path Sandboxing
+## Working-Directory Checks
 
-All file tools use `resolve_path()` to enforce path sandboxing:
+All file tools use `resolve_path()` to keep paths inside the working directory, in every permission mode:
 
 - Paths are canonicalized, resolving symlinks and `..` components.
 - Any path that escapes the working directory is rejected.
+- Writes to protected files (credentials, shell start-up files, Rusty's settings, `.git/config`, `.git/hooks`, `.vscode`, `.github/workflows` and similar) always ask first, even in accept-edits and bypass mode. See [Protected Files](/configuration/permissions/#protected-files).
 - **TOCTOU hardening**: The implementation avoids checking `path.exists()` before `canonicalize()` to prevent symlink race conditions. Pre-write verification (`verify_not_escaping_symlink()`) runs before file creation, and post-write re-verification (`verify_no_symlink_escape()`) runs after writes to guard against symlink attacks.

@@ -12,7 +12,13 @@ cd rusty
 cargo build --release
 ```
 
-构建产物位于 `./target/release/rusty`。将它移动到 `PATH` 中的某个目录：
+构建产物位于 `./target/release/rusty`。可以用 Cargo 安装：
+
+```bash
+cargo install --path crates/cli
+```
+
+或者自己把它移动到 `PATH` 中的某个目录：
 
 ```bash
 # macOS / Linux
@@ -50,7 +56,7 @@ Rusty 编译为单个静态链接的二进制文件，没有运行时依赖。�
 
 ### 构建依赖
 
-- Rust 工具链 1.75+（2021 edition）
+- 仓库 `rust-toolchain.toml` 中固定的 Rust 工具链（构建时 rustup 会自动安装）
 - 一个 C 编译器（Linux 上部分内联 C 库需要）
 
 通过 [rustup](https://rustup.rs/) 安装 Rust：
@@ -67,23 +73,4 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 rusty --help
 ```
 
-这会显示所有可用的 CLI 参数与运行模式。
-
-## Shell 补全
-
-Rusty 通过 clap 支持 shell 补全。为你的 shell 生成补全脚本：
-
-```bash
-# Bash
-rusty --completions bash > ~/.bash_completion.d/rusty
-
-# Zsh
-rusty --completions zsh > ~/.zfunc/_rusty
-
-# Fish
-rusty --completions fish > ~/.config/fish/completions/rusty.fish
-```
-
-:::note
-如果 shell 补全尚未接入，你可以在 GitHub 上作为功能请求提出。
-:::
+这会显示所有可用的 CLI 参数。`rusty --version` 会打印已安装的版本。

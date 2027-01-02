@@ -6,24 +6,33 @@ description: Rusty configuration files and runtime settings
 
 ## Settings File
 
-Rusty stores its persistent configuration at `~/.rusty/settings.json`. This file is created by the setup wizard on first run.
+Rusty stores its persistent configuration at `~/.rusty/settings.json`. The setup wizard creates it on first run, and the wizard and `/settings` write it, so you rarely need to edit it by hand. Rusty keeps `~/.rusty` readable only by your user (mode 0700) and writes `settings.json` with mode 0600 on Unix.
 
 ```json
 {
-  "api_key": "sk-...",
-  "api_base": "https://api.xiaomimimo.com/v1",
-  "default_model": "mimo-v2.5-pro",
-  "models": [],
-  "active_model": "mimo-v2.5-pro",
-  "api_keys": {},
-  "allowed_tools": [
-    "bash:git status",
-    "bash:cargo check"
+  "models": [
+    {
+      "group": "Kimi",
+      "name": "kimi-global",
+      "api_base": "https://api.kimi.ai/coding/v1",
+      "model": "k3.1-pro",
+      "fast_model": "k3.2-flash",
+      "context_window": 1048576
+    },
+    {
+      "group": "Local",
+      "name": "local",
+      "api_base": "http://local-llm:8000/v1",
+      "model": "qwen3-coder"
+    }
   ],
+  "active_model": "kimi-global",
   "credential_store": "keyring",
-  "thinking_level": "normal",
-  "permission_mode": "default",
-  "permissions": {}
+  "allowed_tools": [
+    "bash:cmd:git status",
+    "bash:cmd:cargo check"
+  ],
+  "thinking_level": "normal"
 }
 ```
 
@@ -31,93 +40,96 @@ Rusty stores its persistent configuration at `~/.rusty/settings.json`. This file
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `api_key` | string | API key for the LLM provider (stored if not using keyring) |
-| `api_base` | string | Base URL for the API endpoint |
-| `default_model` | string | Model identifier to use by default |
 | `models` | array | Model registry entries (see Model Registry below) |
-| `active_model` | string | Which model entry is currently active |
-| `api_keys` | object | Per-model API keys (keyed by model ID) |
-| `allowed_tools` | string[] | Permanently allowed tool invocations |
-| `credential_store` | enum | `"keyring"` or `"settings_file"` |
-| `thinking_level` | enum | `"minimal"`, `"normal"`, or `"deep"` |
-| `permission_mode` | enum | `"default"`, `"accept-edits"`, `"bypass"`, or `"plan"` |
-| `permissions` | object | Per-tool permission decisions |
+| `active_model` | string | Name of the active model entry |
+| `api_keys` | object | Keys saved in the settings file, keyed by entry name (plain text) |
+| `credential_store` | enum | `"keyring"` or `"settings_file"` (the default). Where the setup wizard stored its key. |
+| `keyring_entry` | string | The entry the OS keyring's key belongs to. The keyring holds one key, and it only goes to this entry. |
+| `allowed_tools` | string[] | Permanently allowed tool calls (see [Permissions](/configuration/permissions/)) |
+| `thinking_level` | enum | `"minimal"`, `"normal"`, `"deep"` or `"extended"` |
+| `permission_mode` | enum | Default permission mode saved from the `/settings` screen |
+
+See [Credentials](/configuration/credentials/) for how keys are stored and which key goes where.
+
+Older settings files with flat `api_key`, `api_base` and `default_model` fields are still read: Rusty turns them into a model entry named `default`, and the old key only goes to that entry.
 
 ## Model Registry
 
-The `models` array defines available LLM models. Each entry has:
+The `models` array defines the models you can switch between. Each entry has:
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `group` | string | Display grouping (e.g. "Xiaomi", "Anthropic") |
-| `name` | string | Human-readable name |
-| `provider` | enum | `OpenAI` or `Anthropic` (determines wire format) |
+| `name` | string | Unique entry name, used by `active_model`, `api_keys` and `--preset` |
+| `provider` | enum | Wire format. Leave it out for OpenAI-compatible endpoints (the default), or set `"anthropic"` for Anthropic's API. |
 | `api_base` | string | API endpoint URL |
 | `model` | string | Model ID sent to the API |
+| `fast_model` | string | Cheaper model on the same endpoint for background work (compaction, suggestions, explore sub-agents) |
 | `available_models` | string[] | Models to offer in the picker |
 | `context_window` | number | Context window size in tokens |
 | `thinking_budget` | number | Token budget for reasoning/thinking |
-| `max_tokens` | number | Max output tokens |
+| `max_tokens` | number | Max output tokens (default 16384) |
 | `temperature` | number | Sampling temperature |
-| `extra_headers` | object | Additional HTTP headers |
+| `extra_headers` | object | Additional HTTP headers. They are only sent to this entry's server. |
 
-The `active_model` field selects which model entry is used. The TUI `/settings` command provides a visual editor for the model registry.
+The `active_model` field selects which entry is used. The TUI `/settings` command provides an editor for the model registry, keys and the active model.
 
 ## Thinking Levels
 
-The `thinking_level` field controls the token budget allocated to reasoning:
+The `thinking_level` field, or `--thinking-level` for one run, sets how much reasoning Rusty asks for. Each level corresponds to a token budget:
 
 | Level | Token Budget | Use Case |
 |-------|-------------|----------|
 | `minimal` | 1024 | Simple queries, quick responses |
 | `normal` | 4096 | Standard multi-step tasks |
 | `deep` | 16384 | Complex reasoning, architecture decisions |
+| `extended` | 32768 | The deepest level, for complex architectural work |
 
-**Dynamic adjustment**: The agent automatically adjusts the thinking level based on context:
-
-- Multi-step tasks (2+ tool turns) are boosted from Minimal to Normal.
-- Context usage above 70% triggers a one-level step-down.
-- Context usage above 85% forces Minimal regardless of setting.
+**Per-turn adjustment**: a thinking budget is only sent when the model has one configured (`thinking_budget` on the entry, or `--thinking-budget`). Rusty uses the full budget when the model is responding to your input, after a failed tool result, and in plan mode. When the latest messages are all successful tool results, it sends the minimal budget instead.
 
 ## CLI Flags
 
-All settings can be overridden at runtime via CLI flags:
+Most settings can be overridden for one run with CLI flags:
 
 | Flag | Description |
 |------|-------------|
-| `--model` | Override the model |
-| `--api-key` | Override the API key |
+| `-m`, `--model` | Override the model |
+| `--fast-model` | Override the fast model used for background work |
+| `--no-fast-model` | Use the main model for background work too |
+| `--api-key` | API key (prefer `RUSTY_API_KEY` or the setup wizard) |
 | `--api-base` | Override the API base URL |
-| `--preset` | Use a named preset (overrides api_base and model) |
+| `--preset` | Use a named preset or entry (see [Presets](/configuration/presets/)) |
 | `--permissions` | Set permission mode: `default`, `accept-edits`, `bypass`, `plan` |
 | `--max-turns` | Maximum agent loop iterations |
 | `--max-tokens` | Maximum tokens in the response |
 | `--temperature` | Sampling temperature |
 | `--thinking-budget` | Token budget for reasoning/thinking content |
+| `--thinking-level` | Thinking level: `minimal`, `normal`, `deep`, `extended` |
 | `--cwd` | Set the working directory |
-| `--prompt` | Run in headless mode with a single prompt |
+| `-p`, `--prompt` | Run a single prompt without the TUI |
 | `--headless` | Run in stdin REPL mode |
 | `--resume` | Resume a saved session by ID |
-| `--list-sessions` | List all saved sessions |
-| `--verbose` | Enable verbose logging |
-| `--setup` | Force the setup wizard to run |
-| `--no-claude-md` | Disable discovery of AGENTS.md/CLAUDE.md/RUSTY.md context files |
-| `--append-system-prompt` | Append additional text to the system prompt |
+| `--list-sessions` | List saved sessions |
+| `-v`, `--verbose` | Enable verbose output |
+| `--setup` | Run the setup wizard |
+| `--keymap` | JSON keymap file for custom key bindings |
 
 ## Environment Variables
 
 | Variable | Purpose |
 |----------|---------|
-| `OPENAI_API_KEY` | API key (lower priority than `RUSTY_API_KEY`) |
-| `RUSTY_API_KEY` | API key (higher priority) |
-| `OPENAI_BASE_URL` | API base URL |
-| `RUST_LOG` | Logging level (`debug`, `info`, `warn`) |
+| `RUSTY_API_KEY` | API key for whatever endpoint Rusty uses |
+| `OPENAI_API_KEY` | API key, only sent to `https://api.openai.com` or `OPENAI_BASE_URL` |
+| `OPENAI_BASE_URL` | Endpoint to use when no model entry is active |
+| `RUST_LOG` | Logging level (`debug`, `info`, `warn`; default `warn`) |
+| `RUSTY_LOG_DIR` | Where log files go (default: the platform cache directory) |
 
 ## Resolution Order
 
-Settings are resolved in this order (later wins):
+Rusty picks the endpoint in this order:
 
-1. Preset defaults
-2. `~/.rusty/settings.json`
-3. Environment variables
-4. CLI flags
+1. `--api-base`, if given.
+2. The active model entry.
+3. With no active entry: the `--preset` endpoint, then `OPENAI_BASE_URL`.
+
+`--preset` replaces the active entry for that run. Other flags such as `--model`, `--max-tokens` or `--temperature` override the entry's values. There is no built-in default endpoint: if none is set, Rusty says so and stops.

@@ -8,6 +8,8 @@ description: Execute shell commands with automatic classification
 
 The `bash` tool executes shell commands in the working directory. It uses an automatic classifier to determine whether a command is read-only or requires write/execute permissions.
 
+Commands run with your user's permissions. The classifier and approval prompts are a check on what the model does, not a sandbox.
+
 ## Parameters
 
 | Parameter | Type | Required | Description |
@@ -21,63 +23,66 @@ Rusty classifies bash commands to determine permission requirements automaticall
 
 ### Read-Only Commands
 
-These commands are auto-allowed and bypass write permissions:
+These commands run without asking:
 
-**File inspection:** `ls`, `cat`, `head`, `tail`, `wc`, `find`, `file`, `stat`, `du`
+**File inspection:** `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `file`, `stat`, `du`, `diff`, `tree` (without `-o`), `find` (without `-exec`, `-ok`, `-delete`, `-fprint` or `-fls`), `sed` (when its script only prints or edits the text stream: no `e`, `w`, `W`, `r` or `R`, no `-i` or `-f`), `sort` (without `-o` or `--compress-program`)
 
-**Git read operations:** `git status`, `git log`, `git diff`, `git show`, `git branch`, `git remote`
+**Git read operations:** `git status`, `git log`, `git diff`, `git show` and `git blame` (without `--output`, `--upload-pack`, `--receive-pack`, `--exec`, or `grep -O`); `git branch` and `git tag` when listing; `git remote`, `git remote -v`, `git remote show` and `git remote get-url`
 
-**Build and test:** `cargo check`, `cargo test`, `cargo clippy`, `cargo build`, `npm test`, `yarn test`, `pytest`
+**Project info:** `cargo metadata --no-deps`, `cargo fmt --check`, `npm list`, `npm view`, `npm config list` (without `--json`), `pip list`, `pip show`
 
-**Package info:** `npm list`, `cargo tree`, `pip list`
-
-**System info:** `uname`, `whoami`, `pwd`, `which`, `env`, `date`
+**System info:** `uname`, `whoami`, `pwd`, `which`, `date`
 
 ### Write/Execute Commands
 
-These commands require explicit permission in `default` mode:
+These commands ask first in `default` and `accept-edits` mode:
 
 **Git write operations:** `git commit`, `git push`, `git checkout`, `git merge`, `git rebase`, `git stash`
 
 **File operations:** `rm`, `mv`, `cp`, `chmod`, `chown`, `mkdir`, `touch`
 
-**Package management:** `npm install`, `pip install`, `cargo install`
+**Build, test and packages:** `cargo check`, `cargo clippy`, `cargo test`, `cargo tree`, `cargo metadata`, `cargo build`, `cargo run`, `npm test`, `npm install`, `npx`, `pip install`, `cargo install`. Commands that compile a project run its build scripts and macros, and `cargo tree` and `cargo metadata` can call a rustc wrapper set in the project's cargo config, so they ask like any other code.
 
-**Execution:** `docker`, `ssh`, `curl`, `wget`, `python`, `node`
+**Writes through options:** `git diff --output`, `git archive`, creating or deleting branches, tags and remotes, `npm version <x>`, `npm config get`/`set`, `sed` scripts with `e`, `w` or `W`, `sort --compress-program`, and git's `--upload-pack`, `--receive-pack`, `--exec` and `grep -O`
+
+**Execution:** `ssh`, `curl`, `wget`, `python`, `node`, `env`, `eval`, `source`, `xargs`
+
+Anything not on the read-only list asks first.
 
 ### Piped Commands
 
-When commands are piped, the classifier examines the full pipeline. If all components are read-only, the command is classified as read-only:
+When commands are piped or chained (`|`, `&&`, `||`, `;`), the classifier examines every part. If all parts are read-only, the command is classified as read-only. Redirects, heredocs, command substitution, globs, variables and `..` always make a command ask:
 
 ```bash
 # Read-only: ls piped to grep
 ls -la | grep ".rs"
 
-# Write: redirect to file
+# Asks: redirect to file
 echo "hello" > output.txt
 ```
 
-## Path Sandboxing
+## Path Checks
 
-The bash tool performs path validation before executing commands via `check_bash_paths()`:
+Outside bypass mode, the bash tool validates paths before executing commands via `check_bash_paths()`:
 
-- **Path token extraction**: Parses the command for path-like tokens (absolute paths, `./`, `../`, `~` expansions).
-- **Redirect target validation**: Extracts and validates redirect targets (`>`, `>>`, `2>`) against the working directory.
+- **Path token extraction**: Parses the command for path-like tokens (absolute paths, `..` components, `~` expansions, option values such as `--out=/path`).
+- **Redirect target validation**: Validates every redirect target (`<`, `>`, `>>`, `2>`, `&>`) against the working directory.
+- **Directory changes**: Follows `cd`, `pushd` and `popd` so later parts of the command are checked against the new directory.
 - **Boundary enforcement**: Rejects commands where any path token or redirect target resolves outside the working directory.
 
 ```bash
 # Allowed: relative path within project
 cat src/main.rs
 
-# Blocked: absolute path outside sandbox
+# Blocked: absolute path outside the working directory
 cat /etc/passwd
 
-# Blocked: redirect target outside sandbox
+# Blocked: redirect target outside the working directory
 echo "data" > /tmp/output.txt
 ```
 
-:::note
-Path sandboxing does not catch paths constructed via shell variables (`$VAR`), subshells, or commands that `cd` internally. Complex pipelines may have reduced coverage.
+:::caution
+The path check does not catch read paths built from shell variables or subshells, or what scripts run through interpreters (`bash -c`, `python -c`, ...) do. Bypass mode skips the check entirely, so bash commands can touch any file your user can. There is no OS-level sandbox yet.
 :::
 
 ## Examples

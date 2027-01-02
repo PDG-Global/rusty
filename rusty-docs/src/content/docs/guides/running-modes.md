@@ -19,12 +19,12 @@ The default mode launches a full terminal UI built with Ratatui. This provides:
 - Status bar showing model, permission mode, and token usage
 - Scrollable message history
 - Session save on exit
-- Model registry picker via the sidebar (`/settings`)
+- Settings screen for models, keys and the active model (`/settings`)
 - Plan mode: Shift+Tab or `/plan`, read-only investigation, then plan approval
 
 ```bash
 rusty
-rusty --preset openai --api-key sk-...
+RUSTY_API_KEY=YOUR_KEY rusty --preset kimi
 rusty --permissions plan
 ```
 
@@ -33,15 +33,19 @@ rusty --permissions plan
 | Key | Action |
 |-----|--------|
 | `Enter` | Send message |
-| `Up/Down` | Scroll history |
+| `Up/Down` | Recall earlier input |
+| `PageUp/PageDown` | Scroll the transcript |
 | `Tab` | Autocomplete slash commands |
 | `Shift+Tab` | Cycle mode: default, accept-edits, plan |
-| `Ctrl+C` | Cancel current operation |
-| `Ctrl+D` | Exit |
+| `Esc` | Cancel the current response |
+| `Ctrl+C` | Exit (press twice) |
+| `Ctrl+D` | Exit (when the input is empty) |
+
+Use `--keymap <FILE>` to load custom key bindings from a JSON file.
 
 ## Headless Mode
 
-Headless mode runs a single prompt and prints the response. No interactive UI is displayed. Useful for scripting, CI pipelines, and non-interactive workflows.
+Headless mode (`--prompt`) runs a single prompt and prints the response. No interactive UI is displayed. Useful for scripting, CI pipelines, and non-interactive workflows.
 
 ```bash
 rusty --prompt "Explain the error handling in this codebase"
@@ -55,7 +59,9 @@ Options available in headless mode:
 | `--prompt` | The prompt to send (required, triggers headless mode) |
 | `--max-turns` | Maximum agent loop iterations |
 | `--max-tokens` | Maximum tokens in the response |
-| `--permissions` | Permission mode (use `bypass` for non-interactive) |
+| `--permissions` | Permission mode |
+
+There is no one to answer prompts in this mode, so any tool call that would ask is denied, and writes to protected files are always refused. Use `--permissions accept-edits` to let file edits through. `bypass` also lets bash commands run without asking, including commands that touch paths outside the working directory, so only use it in a disposable environment such as a container or VM.
 
 The session is saved automatically after the response completes.
 
@@ -81,7 +87,7 @@ Features:
 | Interactive coding session | TUI |
 | Scripting and automation | Headless |
 | Simple terminal or SSH session | Stdin REPL |
-| CI/CD pipelines | Headless with `--permissions bypass` |
+| CI/CD pipelines | Headless, with `--permissions bypass` only in a disposable container or VM |
 | Quick one-off question | Headless |
 | Long-running development work | TUI with session resume |
 | Planning and task tracking | TUI plan mode (Shift+Tab or `/plan`) |

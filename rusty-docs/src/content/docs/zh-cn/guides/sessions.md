@@ -6,7 +6,7 @@ description: 保存、恢复与管理对话会话
 
 ## 概述
 
-Rusty 会自动将对话会话以 JSON 文件形式保存到 `~/.rusty/sessions/`。每个会话存储完整的消息历史、模型信息与时间戳。
+Rusty 会自动将对话会话以 JSON 文件形式保存在 `~/.rusty/sessions/` 下，每个项目（工作目录）使用单独的文件夹。每个会话存储完整的消息历史、模型信息与时间戳。
 
 ## 会话存储
 
@@ -14,15 +14,19 @@ Rusty 会自动将对话会话以 JSON 文件形式保存到 `~/.rusty/sessions/
 
 ```
 ~/.rusty/sessions/
-├── <session-id>.json
-├── <session-id>.notes.md
-├── <session-id>.checkpoint.md
-└── ...
+└── <project>-<hash>/
+    ├── <session-id>.json
+    ├── <session-id>.notes.md
+    ├── <session-id>.checkpoint.md
+    └── ...
 ```
+
+项目文件夹名由工作目录名加上其完整路径的短哈希组成，因此不同项目永远看不到彼此的会话。
 
 每个会话文件包含：
 
 - **id**：唯一会话标识符
+- **name**：用 `/rename` 设置的可选名称
 - **messages**：完整的对话历史
 - **model**：本次对话使用的模型
 - **created_at**：会话开始时间戳
@@ -37,7 +41,7 @@ Rusty 会自动将对话会话以 JSON 文件形式保存到 `~/.rusty/sessions/
 | `<id>.notes.md` | 由 `note` 工具写入的会话级暂存区。内容在检查点提取时被处理，使用后清空。 |
 | `<id>.checkpoint.md` | 在第二级压缩期间提取的结构化状态。当旧消息被总结时，保留关键上下文。 |
 
-删除会话时，附属文件会被自动清理。
+附属文件会随会话一起删除。
 
 ## 列出会话
 
@@ -47,7 +51,7 @@ Rusty 会自动将对话会话以 JSON 文件形式保存到 `~/.rusty/sessions/
 rusty --list-sessions
 ```
 
-这会显示一个包含会话 ID、模型与时间戳的表格。
+这会列出当前项目已保存的会话。
 
 ## 恢复会话
 
@@ -57,7 +61,7 @@ rusty --list-sessions
 rusty --resume <session-id>
 ```
 
-在 TUI 模式下，使用 `/resume` 斜杠命令可打开交互式选择器，浏览并选择已保存的会话。
+在 TUI 模式下，使用 `/resume` 斜杠命令可打开交互式选择器，浏览并选择已保存的会话。在标准输入 REPL 模式下，`/resume` 会列出会话并让你输入编号。
 
 ## 会话管理
 
@@ -75,7 +79,7 @@ rusty --resume <session-id>
 
 ### 会话数量
 
-已保存会话的数量没有硬性上限。会话会在 `~/.rusty/sessions/` 中累积，直到手动清理。
+Rusty 启动时会删除当前项目中 30 天未更新的会话，并最多保留最近的 50 个会话。它们的附属文件会一并删除。
 
 ## 工作流示例
 
@@ -102,7 +106,7 @@ rusty --resume <session-id>
 
 ```bash
 # 第一次调用
-rusty --prompt "分析这个 crate 的结构" --headless
+rusty --prompt "分析这个 crate 的结构"
 
 # 恢复以进行后续（会话已由上次调用自动保存）
 rusty --resume <session-id> --prompt "现在提出改进建议"
