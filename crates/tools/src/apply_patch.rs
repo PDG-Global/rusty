@@ -177,6 +177,24 @@ enum HunkLine {
     Insert(String),
 }
 
+/// The files a patch adds, updates or deletes, read with the same parser
+/// the tool applies it with, so a permission check sees exactly the files
+/// the tool would write. Empty if the patch doesn't parse (the tool then
+/// refuses it too).
+pub fn patch_target_paths(patch: &str) -> Vec<String> {
+    parse_patch(patch)
+        .map(|ops| {
+            ops.into_iter()
+                .map(|op| match op {
+                    PatchOp::AddFile { path, .. }
+                    | PatchOp::UpdateFile { path, .. }
+                    | PatchOp::DeleteFile { path } => path,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn parse_patch(patch: &str) -> Result<Vec<PatchOp>, RustyError> {
     let trimmed = patch.trim();
 

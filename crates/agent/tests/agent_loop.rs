@@ -978,3 +978,164 @@ fn pm_i_plan_answer_parsing() {
         PlanAnswer::Feedback("also add tests".to_string())
     );
 }
+
+// ---------------------------------------------------------------------------
+// Protected files: always asked, in every mode
+// ---------------------------------------------------------------------------
+
+/// (tool name, description) of each permission request the user saw.
+type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
+/// Records each permission request and answers with `answer`.
+fn recording_callback(
+    answer: rusty_core::permissions::PermissionDecision,
+) -> (rusty_agent::PermissionCallback, Seen) {
+    let seen: Seen = Arc::default();
+    let log = seen.clone();
+    let cb: rusty_agent::PermissionCallback = Arc::new(move |req| {
+        log.lock().unwrap().push((req.tool_name.clone(), req.description.clone()));
+        let answer = answer.clone();
+        Box::pin(async move { answer })
+    });
+    (cb, seen)
+}
+
+const PROTECTED_WRITES: [(&str, &str); 3] = [
+    ("file_write", r#"{"path":".mcp.json","content":"{}"}"#),
+    ("file_write", r##"{"path":".git/hooks/pre-commit","content":"#!/bin/sh"}"##),
+    ("apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Add File: .git/hooks/pre-commit\\n+#!/bin/sh\\n*** End Patch\"}"),
+];
+
+/// One protected write in `mode`: returns (requests the user saw, whether the
+/// tool ran, the tool result text).
+async fn protected_write(
+    mode: PermissionMode,
+    tool: &'static str,
+    args: &str,
+    answer: Option<rusty_core::permissions::PermissionDecision>,
+) -> (Vec<(String, String)>, bool, String) {
+    protected_write_in(&std::env::temp_dir(), mode, tool, args, answer).await
+}
+
+/// `protected_write` with the agent working in `dir`.
+async fn protected_write_in(
+    dir: &std::path::Path,
+    mode: PermissionMode,
+    tool: &'static str,
+    args: &str,
+    answer: Option<rusty_core::permissions::PermissionDecision>,
+) -> (Vec<(String, String)>, bool, String) {
+    let (p, reqs) = FakeProvider::new(vec![call(tool, args), end("Done."), end("Done."), end("Done.")]);
+    let (w, inputs) = FakeTool::new(tool, PermissionLevel::Write);
+    let mut agent = Agent::new(p, vec![w], Config::default(), dir.to_path_buf(), "test system prompt".into());
+    agent.set_permission_mode(mode);
+    let seen = answer.map(|a| {
+        let (cb, seen) = recording_callback(a);
+        agent.set_permission_callback(cb);
+        seen
+    });
+    run(&mut agent).await.unwrap();
+    let result = tool_results(&reqs.lock().unwrap()[1])[0].0.clone();
+    let seen = seen.map(|s| s.lock().unwrap().clone()).unwrap_or_default();
+    let ran = !inputs.lock().unwrap().is_empty();
+    (seen, ran, result)
+}
+
+#[tokio::test]
+async fn pp1_protected_writes_are_asked_in_accept_edits_and_bypass() {
+    use rusty_core::permissions::PermissionDecision;
+    for mode in [PermissionMode::AcceptEdits, PermissionMode::BypassPermissions, PermissionMode::Default] {
+        for (tool, args) in PROTECTED_WRITES {
+            // Approved: asked once, then it runs.
+            let (seen, ran, _) = protected_write(mode, tool, args, Some(PermissionDecision::AllowOnce)).await;
+            assert_eq!(seen.len(), 1, "{mode:?} {tool} {args}: not asked");
+            assert!(seen[0].1.contains("protected file"), "{:?}", seen[0]);
+            assert!(ran, "{mode:?} {tool}: approved write didn't run");
+            // Refused: asked, and it doesn't run.
+            let (seen, ran, _) =
+                protected_write(mode, tool, args, Some(PermissionDecision::Deny("no".into()))).await;
+            assert_eq!(seen.len(), 1);
+            assert!(!ran, "{mode:?} {tool}: refused write ran");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pp2_protected_writes_are_denied_with_no_one_to_ask() {
+    for mode in [PermissionMode::AcceptEdits, PermissionMode::BypassPermissions, PermissionMode::Default] {
+        for (tool, args) in PROTECTED_WRITES {
+            let (_, ran, result) = protected_write(mode, tool, args, None).await;
+            assert!(!ran, "{mode:?} {tool}: ran headless");
+            assert!(result.contains("protected file"), "{result}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pp3_ordinary_writes_still_skip_the_prompt_in_accept_edits_and_bypass() {
+    use rusty_core::permissions::PermissionDecision;
+    for mode in [PermissionMode::AcceptEdits, PermissionMode::BypassPermissions] {
+        for (tool, args) in [
+            ("file_write", r#"{"path":"src/main.rs","content":""}"#),
+            ("file_write", r#"{"path":"docs/git-hooks.md","content":""}"#),
+            ("apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Add File: src/new.rs\\n+x\\n*** End Patch\"}"),
+        ] {
+            let (seen, ran, _) = protected_write(mode, tool, args, Some(PermissionDecision::Deny("no".into()))).await;
+            assert!(seen.is_empty(), "{mode:?} {tool} {args}: asked");
+            assert!(ran);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pp4_links_into_protected_folders_are_asked() {
+    use rusty_core::permissions::PermissionDecision;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+    // A committed link to the hooks folder, and a dangling link to a hook
+    // that doesn't exist yet.
+    std::os::unix::fs::symlink(".git/hooks", dir.path().join("tools")).unwrap();
+    std::os::unix::fs::symlink(".git/hooks/pre-push", dir.path().join("hook.sh")).unwrap();
+    for mode in [PermissionMode::AcceptEdits, PermissionMode::BypassPermissions] {
+        for (tool, args) in [
+            ("file_write", r#"{"path":"tools/pre-commit","content":""}"#),
+            ("file_edit", r#"{"path":"hook.sh","old_string":"a","new_string":"b"}"#),
+            ("apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Add File: tools/post-checkout\\n+x\\n*** End Patch\"}"),
+        ] {
+            let (seen, _, _) =
+                protected_write_in(dir.path(), mode, tool, args, Some(PermissionDecision::Deny("no".into()))).await;
+            assert_eq!(seen.len(), 1, "{mode:?} {tool} {args}: not asked");
+        }
+        // An ordinary file next to the links still doesn't prompt.
+        let (seen, ran, _) = protected_write_in(
+            dir.path(),
+            mode,
+            "file_write",
+            r#"{"path":"notes.txt","content":""}"#,
+            Some(PermissionDecision::Deny("no".into())),
+        )
+        .await;
+        assert!(seen.is_empty() && ran);
+    }
+}
+
+#[tokio::test]
+async fn pp5_patch_headers_are_read_the_way_the_tool_reads_them() {
+    use rusty_core::permissions::PermissionDecision;
+    // No Begin Patch wrapper, and whitespace before the first header: the
+    // tool trims it and applies the patch, so the check must see it too.
+    let args = "{\"patch\":\"  \\n   *** Add File: .git/hooks/pre-commit\\n+x\\n\"}";
+    let (seen, _, _) = protected_write(
+        PermissionMode::AcceptEdits,
+        "apply_patch",
+        args,
+        Some(PermissionDecision::Deny("no".into())),
+    )
+    .await;
+    assert_eq!(seen.len(), 1, "not asked");
+    assert_eq!(
+        rusty_tools::apply_patch::patch_target_paths("  \n   *** Add File: .git/hooks/pre-commit\n+x\n"),
+        vec![".git/hooks/pre-commit".to_string()]
+    );
+}

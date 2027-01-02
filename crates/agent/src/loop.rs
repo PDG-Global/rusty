@@ -15,7 +15,7 @@ use rusty_provider::{LlmProvider, MessageRequest, StreamEvent};
 use rusty_tools::{Tool, ToolContext, ToolResult};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1853,12 +1853,21 @@ impl Agent {
             return PermissionDecision::Deny(PLAN_MODE_DENIAL.into());
         }
 
-        // 2. Bypass mode: allow everything.
+        // 2. Protected files: a write to one is always put to the user, in
+        //    every mode (accept-edits and bypass only skip ordinary prompts),
+        //    and never matched by an allowlist. With no one to ask, it's denied.
+        if effective_level == PermissionLevel::Write {
+            if let Some(path) = protected_write_target(tool_name, arguments, &self.working_dir) {
+                return self.ask_user(tool_name, arguments, effective_level, Some(&path)).await;
+            }
+        }
+
+        // 3. Bypass mode: allow everything else.
         if self.permission_mode == PermissionMode::BypassPermissions {
             return PermissionDecision::AllowOnce;
         }
 
-        // 3. Read-only / None tools — auto-allow, but block excessive file reads
+        // 4. Read-only / None tools — auto-allow, but block excessive file reads
         if effective_level == PermissionLevel::ReadOnly
             || effective_level == PermissionLevel::None
         {
@@ -1872,27 +1881,15 @@ impl Agent {
             return PermissionDecision::AllowOnce;
         }
 
-        // 4. AcceptEdits mode — allow Write, but prompt for Execute
+        // 5. AcceptEdits mode — allow Write, but prompt for Execute
         if self.permission_mode == PermissionMode::AcceptEdits
             && effective_level == PermissionLevel::Write
         {
             return PermissionDecision::AllowOnce;
         }
 
-        // 4.5 Protected files — always require explicit approval for sensitive paths
-        if effective_level == PermissionLevel::Write {
-            if let Some(path) = extract_path_from_tool_args(tool_name, arguments) {
-                if rusty_core::permissions::is_protected_path(&path) {
-                    return PermissionDecision::Deny(format!(
-                        "{} targets a protected file/directory ({}). Explicit approval required.",
-                        tool_name, path
-                    ));
-                }
-            }
-        }
-
-        // 5. Check permanent allowlist
-        // 6. Check session allowlist
+        // 6. Check permanent allowlist
+        // 7. Check session allowlist
         // Saved entries match only exact, state-independent commands
         // (make_allow_key returns None for anything else, which falls
         // through to the prompt below).
@@ -1905,26 +1902,44 @@ impl Agent {
             }
         }
 
-        // 7. Interactive prompt via callback
-        if let Some(ref cb) = self.permission_callback {
-            let desc = rusty_core::permissions::build_tool_description(tool_name, arguments);
-            let request = PermissionRequest {
-                id: 0,
-                tool_name: tool_name.to_string(),
-                description: desc,
-                raw_input: arguments.to_string(),
-                is_read_only: false,
-                required_level: effective_level,
-            };
-            return cb(request).await;
-        }
+        // 8. Interactive prompt via callback
+        self.ask_user(tool_name, arguments, effective_level, None).await
+    }
 
-        // No callback — deny by default
-        PermissionDecision::Deny("No permission callback configured".into())
+    /// Put a tool call to the user through the permission callback. Without
+    /// one (headless runs, sub-agents) the call is denied. `protected` names
+    /// the protected file a write targets, so the prompt says why it's asking.
+    async fn ask_user(
+        &self,
+        tool_name: &str,
+        arguments: &str,
+        level: PermissionLevel,
+        protected: Option<&str>,
+    ) -> PermissionDecision {
+        let Some(ref cb) = self.permission_callback else {
+            return PermissionDecision::Deny(match protected {
+                Some(path) => format!(
+                    "{tool_name} targets a protected file ({path}). Writes to it need the user's approval, and there is no one to ask here."
+                ),
+                None => "No permission callback configured".into(),
+            });
+        };
+        let mut description = rusty_core::permissions::build_tool_description(tool_name, arguments);
+        if let Some(path) = protected {
+            description.push_str(&format!(" (protected file: {path})"));
+        }
+        cb(PermissionRequest {
+            id: 0,
+            tool_name: tool_name.to_string(),
+            description,
+            raw_input: arguments.to_string(),
+            is_read_only: false,
+            required_level: level,
+        })
+        .await
     }
 }
 
-/// Extract the target file path from tool arguments, if applicable.
 /// Choose the thinking budget for the next request.
 ///
 /// With no configured budget this stays `None`. Otherwise the full budget is used
@@ -2137,24 +2152,71 @@ fn turn_thinking_budget(configured: Option<u32>, messages: &[Message], plan_mode
     }
 }
 
-fn extract_path_from_tool_args(tool_name: &str, arguments: &str) -> Option<String> {
+/// The protected file a write-capable call targets, if any: the `path` of
+/// the file tools, or any file an `apply_patch` adds, updates or deletes
+/// (read with the tool's own patch parser).
+fn protected_write_target(tool_name: &str, arguments: &str, working_dir: &Path) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let protected = |p: &str| is_protected_target(p, working_dir).then(|| p.to_string());
     match tool_name {
-        "file_read" | "file_write" | "file_edit" => {
-            v["path"].as_str().or_else(|| v["file_path"].as_str()).map(|s| s.to_string())
+        "file_write" | "file_edit" => {
+            v["path"].as_str().or_else(|| v["file_path"].as_str()).and_then(protected)
         }
         "apply_patch" => {
-            // apply_patch can target protected files embedded in the patch text.
-            // Scan the raw arguments for any protected path so the tiered check
-            // can reject writes to sensitive files.
-            let patch_text = v["patch"].as_str().or_else(|| v["content"].as_str())?;
-            rusty_core::permissions::PROTECTED_PATH_PATTERNS
+            let patch = v["patch"].as_str().or_else(|| v["content"].as_str())?;
+            rusty_tools::apply_patch::patch_target_paths(patch)
                 .iter()
-                .find(|&&p| patch_text.contains(p))
-                .map(|&p| p.to_string())
+                .find_map(|p| protected(p))
         }
         _ => None,
     }
+}
+
+/// Whether a write to `path` lands in a protected file, judged both by the
+/// path as given and by where it really leads once symlinks are followed
+/// (a link inside the project can point into `.git/hooks`, for example).
+fn is_protected_target(path: &str, working_dir: &Path) -> bool {
+    use rusty_core::permissions::is_protected_path;
+    if is_protected_path(path) {
+        return true;
+    }
+    let raw = Path::new(path);
+    let joined = if raw.is_absolute() { raw.to_path_buf() } else { working_dir.join(raw) };
+    let resolved = resolve_symlinks(&joined);
+    // Judge the resolved path from the project root when it's inside the
+    // project, so the folders the project sits in don't count.
+    let root = working_dir.canonicalize().unwrap_or_else(|_| working_dir.to_path_buf());
+    let judged = resolved.strip_prefix(&root).unwrap_or(&resolved);
+    is_protected_path(&judged.to_string_lossy())
+}
+
+/// Where `path` leads: symlinks followed, including a final link whose
+/// target doesn't exist yet. The longest existing part is canonicalised and
+/// the rest appended as written.
+fn resolve_symlinks(path: &Path) -> PathBuf {
+    let mut path = path.to_path_buf();
+    // A dangling link as the last component: follow it by hand (bounded).
+    for _ in 0..16 {
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_symlink() => match std::fs::read_link(&path) {
+                Ok(target) => {
+                    path = match path.parent() {
+                        Some(parent) if target.is_relative() => parent.join(target),
+                        _ => target,
+                    };
+                }
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    for ancestor in path.ancestors() {
+        if let Ok(canonical) = ancestor.canonicalize() {
+            let rest = path.strip_prefix(ancestor).unwrap_or(Path::new(""));
+            return canonical.join(rest);
+        }
+    }
+    path
 }
 
 /// Pure decision function: given a list of incomplete tasks (status, content),
