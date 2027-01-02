@@ -1109,7 +1109,7 @@ impl AppState {
     /// Input that already names a command exactly is kept as typed.
     pub fn accept_autocomplete(&mut self) {
         if let Some(ac) = self.autocomplete.take() {
-            let typed = self.input.trim().to_lowercase();
+            let typed = self.input.trim();
             let exact = ac.matches.iter().any(|(cmd, _)| *cmd == typed);
             if !ac.matches.is_empty() && !exact {
                 self.input = ac.selected_command().to_string();
@@ -3036,6 +3036,18 @@ mod tests {
             s.accept_autocomplete();
             assert_eq!(s.input, "/model");
             assert!(s.autocomplete.is_none());
+        }
+
+        #[test]
+        fn uppercase_input_takes_the_highlighted_command() {
+            // The menu matches case-insensitively but commands parse
+            // case-sensitively, so "/HELP" must be replaced with "/help".
+            let mut s = AppState::default();
+            s.input = "/HELP".to_string();
+            s.autocomplete = AutocompleteState::compute("/HELP");
+            s.accept_autocomplete();
+            assert_eq!(s.input, "/help");
+            assert!(SlashCommand::parse(&s.input).is_some());
         }
 
         #[test]
