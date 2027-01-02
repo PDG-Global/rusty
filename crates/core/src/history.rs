@@ -118,11 +118,18 @@ impl ConversationSession {
     }
 
     pub async fn save(&self, sessions_dir: &Path) -> anyhow::Result<()> {
+        self.write(sessions_dir).await?;
+        // Evict old / excess sessions to keep storage bounded.
+        Self::cleanup(sessions_dir).await;
+        Ok(())
+    }
+
+    /// Write the session file without the cleanup pass, for frequent saves
+    /// (after every turn) where reading every other session would stall.
+    pub async fn write(&self, sessions_dir: &Path) -> anyhow::Result<()> {
         let path = Self::session_path(sessions_dir, &self.id);
         let content = serde_json::to_vec_pretty(self)?;
         atomic_write_async(&path, &content).await?;
-        // Evict old / excess sessions to keep storage bounded.
-        Self::cleanup(sessions_dir).await;
         Ok(())
     }
 
