@@ -102,8 +102,14 @@ pub fn denial_tool_result(reason: &str) -> String {
     }
 }
 
-/// Files and directories that should never be auto-approved for writes,
-/// even in AcceptEdits or Bypass mode. These always require explicit user confirmation.
+/// Files and directories whose writes are always put to the user, in every
+/// permission mode (accept-edits and bypass included), and denied when no one
+/// can be asked. Besides credentials and shell start-up files, this covers
+/// files a tool or editor runs code from when you work in a repository.
+///
+/// A pattern with a `/` matches consecutive path components; one without
+/// matches a single component. Matching is by whole component, never by
+/// substring.
 pub const PROTECTED_PATH_PATTERNS: &[&str] = &[
     ".gitconfig",
     ".bashrc",
@@ -129,42 +135,36 @@ pub const PROTECTED_PATH_PATTERNS: &[&str] = &[
     ".aws/config",
     ".kube/config",
     ".rusty",
+    ".envrc",
+    ".git/config",
+    ".git/hooks",
+    ".vscode",
+    ".github/workflows",
 ];
 
-/// Check if a file path matches any protected pattern.
-/// Uses path-component matching to avoid false positives from substring matching
-/// (e.g. "my_ssh_config" should not match ".ssh").
-pub fn is_protected_path(path: &str) -> bool {
-    let lower = path.to_lowercase();
-    let components: Vec<&str> = lower.split('/').collect();
+/// Path components of `path`, lower-cased, with `.` and empty components
+/// dropped and `..` applied, so `a/./.git//hooks` and `x/../.git/hooks` read
+/// as `.git/hooks`. Both `/` and `\` separate components.
+fn path_components(path: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in path.to_lowercase().split(['/', '\\']) {
+        match c {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            c => out.push(c.to_string()),
+        }
+    }
+    out
+}
 
+/// Whether a write to `path` touches a protected file or directory.
+pub fn is_protected_path(path: &str) -> bool {
+    let components = path_components(path);
     PROTECTED_PATH_PATTERNS.iter().any(|pat| {
-        // Single-segment pattern: match against individual path components
-        if !pat.contains('/') {
-            if components.iter().any(|c| *c == *pat) {
-                return true;
-            }
-            // Also match without leading dot (e.g. "id_rsa" in a path)
-            let trimmed = pat.trim_start_matches('.');
-            if trimmed != *pat
-                && components
-                    .iter()
-                    .any(|c| c.trim_start_matches('.') == trimmed)
-            {
-                return true;
-            }
-            return false;
-        }
-        // Multi-segment pattern: match against joined consecutive components
-        let seg_count = pat.matches('/').count() + 1;
-        if components.len() >= seg_count {
-            for window in components.windows(seg_count) {
-                if window.join("/") == *pat {
-                    return true;
-                }
-            }
-        }
-        false
+        let pat: Vec<&str> = pat.split('/').collect();
+        components.windows(pat.len()).any(|w| w.iter().zip(&pat).all(|(c, p)| c == p))
     })
 }
 
@@ -957,6 +957,48 @@ mod tests {
     #[test]
     fn test_protected_rusty_dir() {
         assert!(is_protected_path("/home/user/.rusty/settings.json"));
+    }
+
+    #[test]
+    fn protected_repo_files_that_run_code() {
+        for p in [
+            ".envrc",
+            "sub/.envrc",
+            ".git/config",
+            ".git/hooks/pre-commit",
+            "/work/repo/.git/hooks/post-checkout",
+            ".vscode/tasks.json",
+            ".vscode/settings.json",
+            ".github/workflows/ci.yml",
+            "pkg/.github/workflows/release.yaml",
+            ".mcp.json",
+            // dot segments, doubled and Windows separators, and case
+            "./.git/./hooks/pre-commit",
+            "src/../.git//hooks/pre-push",
+            ".git\\hooks\\pre-commit",
+            ".GIT/Hooks/pre-commit",
+        ] {
+            assert!(is_protected_path(p), "{p} should be protected");
+        }
+    }
+
+    #[test]
+    fn protection_matches_whole_components_only() {
+        for p in [
+            // look-alikes that are ordinary files
+            "docs/git-hooks.md",
+            ".gitignore",
+            ".git-blame-ignore-revs",
+            "my.envrc.example",
+            "vscode/extension.ts",
+            ".github/ISSUE_TEMPLATE/bug.md",
+            "workflows/.github",
+            // a project folder that happens to share a name
+            "/home/user/rusty/src/main.rs",
+            "/home/user/ssh/notes.txt",
+        ] {
+            assert!(!is_protected_path(p), "{p} should not be protected");
+        }
     }
 
     #[test]
