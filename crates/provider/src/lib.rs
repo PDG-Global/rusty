@@ -17,10 +17,18 @@ use std::sync::Arc;
 /// the cause, such as a refused connection or an unknown host, in its
 /// source chain.
 pub(crate) fn request_error(e: reqwest::Error) -> RustyError {
-    RustyError::Http(describe_request_error(&e))
+    RustyError::Http(describe_request_error(e))
 }
 
-fn describe_request_error(e: &reqwest::Error) -> String {
+/// How a failed name lookup reads in the cause, across platforms.
+const DNS_FAILURES: [&str; 4] = [
+    "dns error",
+    "failed to lookup address",
+    "nodename nor servname",
+    "name or service not known",
+];
+
+fn describe_request_error(e: reqwest::Error) -> String {
     // scheme://host, with the port only when it isn't the default.
     let host = e
         .url()
@@ -35,24 +43,34 @@ fn describe_request_error(e: &reqwest::Error) -> String {
         .unwrap_or_else(|| "the server".to_string());
     // The innermost cause, e.g. "Connection refused (os error 61)".
     let mut chain: Vec<String> = Vec::new();
-    let mut src: Option<&dyn std::error::Error> = std::error::Error::source(e);
+    let mut src: Option<&dyn std::error::Error> = std::error::Error::source(&e);
     while let Some(s) = src {
         chain.push(s.to_string());
         src = s.source();
     }
     let all = chain.join(": ").to_ascii_lowercase();
-    let root = chain.last().cloned().unwrap_or_else(|| e.to_string());
-    if e.is_timeout() {
+    let (timeout, connect) = (e.is_timeout(), e.is_connect());
+    let decode = e.is_decode() || e.is_body();
+    // With no source, the error's own text, minus the URL (its path, query
+    // or credentials must not reach the screen).
+    let root = rusty_core::escape::visible_text(&match chain.last() {
+        Some(last) => last.clone(),
+        None => e.without_url().to_string(),
+    });
+    if timeout {
         format!("{host} didn't answer in time. Check that it's up, or try again.")
     } else if all.contains("connection refused") {
-        format!("Couldn't connect to {host}: nothing is listening there. Is the server running, and is the address right?")
-    } else if all.contains("dns error") || all.contains("failed to lookup address") || all.contains("nodename nor servname") || all.contains("name or service not known") {
+        format!(
+            "Couldn't connect to {host}: nothing is listening there. \
+             Is the server running, and is the address right?"
+        )
+    } else if DNS_FAILURES.iter().any(|p| all.contains(p)) {
         format!("Couldn't find {host}. Check the API address in /settings.")
     } else if all.contains("certificate") || all.contains("tls") || all.contains("ssl") {
         format!("Couldn't make a secure connection to {host}: {root}")
-    } else if e.is_connect() {
+    } else if connect {
         format!("Couldn't connect to {host}: {root}")
-    } else if e.is_decode() || e.is_body() {
+    } else if decode {
         format!("{host} sent a reply Rusty couldn't read: {root}")
     } else {
         format!("The request to {host} failed: {root}")
@@ -190,6 +208,31 @@ mod request_error_tests {
         assert!(msg.starts_with(&format!("Couldn't connect to http://127.0.0.1:{port}")), "{msg}");
         assert!(msg.contains("nothing is listening"), "{msg}");
         assert!(!msg.contains("error sending request"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn an_error_without_a_cause_never_shows_the_full_url() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n");
+        });
+        let e = reqwest::Client::new()
+            .get(format!("http://user:pass@127.0.0.1:{port}/v1/secret-path?key=abc"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap_err();
+        let msg = request_error(e).to_string();
+        assert!(msg.contains(&format!("http://127.0.0.1:{port}")), "{msg}");
+        for leak in ["secret-path", "key=abc", "user", "pass"] {
+            assert!(!msg.contains(leak), "{msg}");
+        }
     }
 
     #[tokio::test]
