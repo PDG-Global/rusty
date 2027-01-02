@@ -1221,6 +1221,16 @@ pub struct AppState {
     /// Used to ignore stale follow-up suggestions arriving after the user
     /// has started typing.
     pub input_at_response_complete: String,
+    /// Rendered layout cache for finished messages, indexed like `messages`.
+    /// Finished messages are immutable once pushed, so their wrapped lines
+    /// only need re-rendering when the fingerprint (role, content, tool
+    /// blocks, chat width) changes. See `crate::ui::draw_chat`.
+    pub chat_render_cache: Vec<Option<crate::ui::CachedMessageLines>>,
+    /// Incremental render cache for the streaming tail; see
+    /// `crate::ui::render_streaming_tail`. Validated by exact string
+    /// prefix against the current `streaming_text`, so a cleared or
+    /// replaced tail invalidates it naturally.
+    pub streaming_render_cache: crate::ui::StreamingRenderCache,
 }
 
 pub struct PendingTool {
@@ -1432,6 +1442,8 @@ impl Default for AppState {
             autocomplete: None,
             confirming_exit: false,
             input_at_response_complete: String::new(),
+            chat_render_cache: Vec::new(),
+            streaming_render_cache: crate::ui::StreamingRenderCache::default(),
         }
     }
 }

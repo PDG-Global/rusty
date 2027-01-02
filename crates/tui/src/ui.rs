@@ -550,6 +550,153 @@ fn start_screen_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
+/// Cached rendered layout for one finished message (its wrapped lines plus
+/// the trailing separator), keyed by `fingerprint` in
+/// `AppState::chat_render_cache`. Finished messages are immutable once
+/// pushed, so a fingerprint hit means the cached lines are exactly what a
+/// fresh render would produce.
+pub struct CachedMessageLines {
+    pub fingerprint: u64,
+    pub lines: Vec<Line<'static>>,
+}
+
+/// Fingerprint of everything a message's rendering depends on: role (which
+/// picks prefix and base style), content, tool blocks (including expansion
+/// state), and chat width (which drives wrapping). Any change that could
+/// alter the rendered lines changes the fingerprint.
+fn chat_message_fingerprint(msg: &crate::app::ChatMessage, width: usize) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    std::mem::discriminant(&msg.role).hash(&mut hasher);
+    msg.content.hash(&mut hasher);
+    // Debug form covers every ToolBlock field, including is_expanded and
+    // full_output, so no rendering input can change without changing this.
+    format!("{:?}", msg.tool_blocks).hash(&mut hasher);
+    width.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Incremental render cache for the streaming tail. `prefix_text` is the
+/// already-rendered stable prefix of `streaming_text`, ending at a clean
+/// line boundary (see `streaming_clean_end`); `prefix_lines` is its
+/// rendered layout. Only prefixes with no tool-indicator lines are cached,
+/// so the cache never depends on mutable `ToolBlock` state.
+#[derive(Default)]
+pub struct StreamingRenderCache {
+    pub prefix_text: String,
+    pub prefix_lines: Vec<Line<'static>>,
+    pub width: usize,
+    pub use_tools: bool,
+}
+
+/// Longest byte offset of `text` that ends at a newline and is a clean
+/// render boundary: even code-fence parity, last line not a table row or
+/// separator, and (when `use_tools`) no tool-indicator lines anywhere in
+/// the prefix. Rendering any prefix ending at such an offset standalone
+/// produces exactly the corresponding prefix of a whole-text render.
+fn streaming_clean_end(text: &str, use_tools: bool) -> usize {
+    let mut best = 0;
+    let mut in_code_block = false;
+    let mut seen_indicator = false;
+    let mut offset = 0;
+    for part in text.split_inclusive('\n') {
+        // Only newline-terminated parts are complete lines; a trailing
+        // partial line is still growing and must never be cached.
+        if !part.ends_with('\n') {
+            break;
+        }
+        let line = &part[..part.len() - 1];
+        offset += part.len();
+        if line.starts_with("```") {
+            in_code_block = !in_code_block;
+        }
+        if use_tools
+            && (line.starts_with("  \u{25B6} ") || line.starts_with("  \u{2713} ") || line.starts_with("  \u{2717} "))
+        {
+            seen_indicator = true;
+        }
+        if !in_code_block && !seen_indicator && !is_table_row(line) && !is_table_separator(line) {
+            best = offset;
+        }
+    }
+    best
+}
+
+fn render_content_segment(
+    segment: &str,
+    use_tools: bool,
+    tool_blocks: &[ToolBlock],
+    is_content_start: bool,
+    lines: &mut Vec<Line<'static>>,
+    width: usize,
+) {
+    if use_tools {
+        render_content_with_tools(
+            segment,
+            tool_blocks,
+            "  ",
+            Style::default().fg(Color::White),
+            lines,
+            width,
+            is_content_start,
+        );
+    } else {
+        render_content(
+            segment,
+            "  ",
+            Style::default().fg(Color::White),
+            lines,
+            width,
+            is_content_start,
+        );
+    }
+}
+
+/// Render the streaming tail, reusing cached lines for the stable prefix
+/// and rendering only the remainder (open constructs + partial last line)
+/// fresh. The remainder's render starts at a clean boundary, so it is
+/// independent of the cached prefix.
+fn render_streaming_tail(app: &mut AppState, width: usize, lines: &mut Vec<Line<'static>>) {
+    let use_tools = !app.streaming_tool_blocks.is_empty();
+    let text = &app.streaming_text;
+    let tool_blocks = &app.streaming_tool_blocks;
+    let cache = &mut app.streaming_render_cache;
+
+    let clean_end = streaming_clean_end(text, use_tools);
+    let valid = cache.width == width
+        && cache.use_tools == use_tools
+        && cache.prefix_text.len() <= clean_end
+        && text.starts_with(&cache.prefix_text);
+    if !valid {
+        *cache = StreamingRenderCache {
+            width,
+            use_tools,
+            ..Default::default()
+        };
+    }
+    if clean_end > cache.prefix_text.len() {
+        let segment = &text[cache.prefix_text.len()..clean_end];
+        let at_start = cache.prefix_lines.is_empty();
+        let mut segment_lines: Vec<Line<'static>> = Vec::new();
+        render_content_segment(segment, use_tools, tool_blocks, at_start, &mut segment_lines, width);
+        cache.prefix_lines.extend(segment_lines);
+        cache.prefix_text = text[..clean_end].to_string();
+    }
+    lines.extend(cache.prefix_lines.iter().cloned());
+    if clean_end < text.len() {
+        let at_start = cache.prefix_lines.is_empty();
+        render_content_segment(
+            &text[clean_end..],
+            use_tools,
+            tool_blocks,
+            at_start,
+            lines,
+            width,
+        );
+    }
+}
+
 fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -569,7 +716,20 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         lines.extend(start_screen_lines(app, width));
     }
 
-    for msg in &app.messages {
+    // Finished messages are immutable once pushed, so reuse their cached
+    // layout when the fingerprint matches; only a changed message (or a
+    // resize, which changes the width in the fingerprint) re-renders.
+    // The streaming tail below is rendered fresh every frame.
+    let messages = &app.messages;
+    let cache = &mut app.chat_render_cache;
+    for (idx, msg) in messages.iter().enumerate() {
+        let fingerprint = chat_message_fingerprint(msg, width);
+        if let Some(entry) = cache.get(idx).and_then(|entry| entry.as_ref()) {
+            if entry.fingerprint == fingerprint {
+                lines.extend(entry.lines.iter().cloned());
+                continue;
+            }
+        }
         let (prefix, base_style) = match msg.role {
             MessageRole::User => (
                 "> ",
@@ -580,19 +740,26 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
             MessageRole::Assistant => ("  ", Style::default().fg(Color::White)),
             MessageRole::System => ("! ", Style::default().fg(Color::LightYellow)),
         };
-
+        let mut msg_lines: Vec<Line> = Vec::new();
         if msg.role == MessageRole::Assistant && !msg.tool_blocks.is_empty() {
-            render_content_with_tools(&msg.content, &msg.tool_blocks, prefix, base_style, &mut lines, width);
+            render_content_with_tools(&msg.content, &msg.tool_blocks, prefix, base_style, &mut msg_lines, width, true);
         } else {
-            render_content(&msg.content, prefix, base_style, &mut lines, width);
+            render_content(&msg.content, prefix, base_style, &mut msg_lines, width, true);
         }
         // Thin separator between messages
-        lines.push(Line::from(Span::styled(
+        msg_lines.push(Line::from(Span::styled(
             "\u{2500}".repeat(width.min(80)),
             Style::default().fg(Color::DarkGray),
         )));
+        if cache.len() <= idx {
+            cache.resize_with(idx + 1, || None);
+        }
+        cache[idx] = Some(CachedMessageLines {
+            fingerprint,
+            lines: msg_lines.clone(),
+        });
+        lines.extend(msg_lines);
     }
-
     // Thinking text — collapsed or expanded
     if app.is_thinking {
         let think_style = Style::default()
@@ -652,26 +819,10 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         lines.push(Line::from(""));
     }
 
-    // Streaming text
+    // Streaming text — only the stable prefix is cached; the open tail
+    // (partial line, code block, table, tool indicator) renders fresh.
     if app.is_streaming && !app.streaming_text.is_empty() {
-        if !app.streaming_tool_blocks.is_empty() {
-            render_content_with_tools(
-                &app.streaming_text,
-                &app.streaming_tool_blocks,
-                "  ",
-                Style::default().fg(Color::White),
-                &mut lines,
-                width,
-            );
-        } else {
-            render_content(
-                &app.streaming_text,
-                "  ",
-                Style::default().fg(Color::White),
-                &mut lines,
-                width,
-            );
-        }
+        render_streaming_tail(app, width, &mut lines);
         lines.push(Line::from(Span::styled(
             "  \u{2588}",
             Style::default().fg(Color::Green),
@@ -767,14 +918,21 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
     }
 }
 
-/// Render content with code blocks, tables, inline markdown, and word wrapping
+/// Render content with code blocks, tables, inline markdown, and word wrapping.
+///
+/// `is_content_start` marks a render of the very first segment of a message:
+/// only then does the first line use `prefix` and a heading at the top skip
+/// its leading blank line. Segment renders mid-message pass `false` so they
+/// compose identically with a whole-message render.
 fn render_content(
     content: &str,
     prefix: &str,
     base_style: Style,
     lines: &mut Vec<Line>,
     width: usize,
+    is_content_start: bool,
 ) {
+    let first_indent = if is_content_start { prefix } else { "  " };
     let msg_lines: Vec<&str> = content.lines().collect();
     let mut in_code_block = false;
 
@@ -896,10 +1054,10 @@ fn render_content(
                 _ => base_style.fg(Color::Cyan).add_modifier(Modifier::BOLD),
             };
             // Add blank line before heading (unless it's the first content)
-            if !lines.is_empty() {
+            if !lines.is_empty() || !is_content_start {
                 lines.push(Line::from(""));
             }
-            let indent = if i == 0 { prefix } else { "  " };
+            let indent = if i == 0 { first_indent } else { "  " };
             let mut spans = vec![Span::styled(indent.to_string(), base_style)];
             spans.extend(parse_inline_markdown(&heading.text, style));
             for wrapped_line in wrap_line(&spans, width, indent) {
@@ -920,7 +1078,7 @@ fn render_content(
 
         // Unordered list items: - , * , +
         if let Some(item_text) = parse_unordered_list_item(line_str) {
-            let indent = if i == 0 { prefix } else { "  " };
+            let indent = if i == 0 { first_indent } else { "  " };
             let mut spans = vec![Span::styled(indent.to_string(), base_style)];
             spans.push(Span::styled("• ", base_style));
             spans.extend(parse_inline_markdown(&item_text, base_style));
@@ -932,7 +1090,7 @@ fn render_content(
 
         // Ordered list items: 1. , 2. , etc.
         if let Some((num, item_text)) = parse_ordered_list_item(line_str) {
-            let indent = if i == 0 { prefix } else { "  " };
+            let indent = if i == 0 { first_indent } else { "  " };
             let mut spans = vec![Span::styled(indent.to_string(), base_style)];
             spans.push(Span::styled(format!("{num}. "), base_style));
             spans.extend(parse_inline_markdown(&item_text, base_style));
@@ -947,7 +1105,7 @@ fn render_content(
             let quote_style = Style::default()
                 .fg(Color::Gray)
                 .add_modifier(Modifier::ITALIC);
-            let indent = if i == 0 { prefix } else { "  " };
+            let indent = if i == 0 { first_indent } else { "  " };
             let mut spans = vec![Span::styled(indent.to_string(), base_style)];
             spans.push(Span::styled("│ ", Style::default().fg(Color::Gray)));
             spans.extend(parse_inline_markdown(&quote_text, quote_style));
@@ -958,7 +1116,7 @@ fn render_content(
         }
 
         // First line gets the prefix
-        let indent = if i == 0 { prefix } else { "  " };
+        let indent = if i == 0 { first_indent } else { "  " };
         let mut spans = vec![Span::styled(indent.to_string(), base_style)];
         spans.extend(parse_inline_markdown(line_str, base_style));
         // Wrap the line
@@ -982,10 +1140,11 @@ fn render_content_with_tools(
     base_style: Style,
     lines: &mut Vec<Line<'static>>,
     width: usize,
+    is_content_start: bool,
 ) {
     let msg_lines: Vec<&str> = content.lines().collect();
     let mut tool_block_idx = 0;
-    let mut is_first_content_line = true;
+    let mut is_first_content_line = is_content_start;
     let mut in_code_block = false;
 
     for line_text in &msg_lines {
@@ -3486,6 +3645,7 @@ mod permission_panel_tests {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 mod start_screen_tests {
     use super::*;
 
@@ -3597,5 +3757,153 @@ mod start_screen_tests {
         // Too narrow for the left side at all: the right side still shows.
         let s = status_text(&a, 50);
         assert!(s.contains("Ask before changes"), "{s:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::style::{Color, Style};
+
+    const WIDTH: usize = 60;
+
+    fn render_whole(content: &str, use_tools: bool, tool_blocks: &[ToolBlock]) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        render_content_segment(content, use_tools, tool_blocks, true, &mut lines, WIDTH);
+        lines
+    }
+
+    fn render_split(
+        content: &str,
+        split: usize,
+        use_tools: bool,
+        tool_blocks: &[ToolBlock],
+    ) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        let mut first = Vec::new();
+        render_content_segment(
+            &content[..split],
+            use_tools,
+            tool_blocks,
+            true,
+            &mut first,
+            WIDTH,
+        );
+        lines.extend(first);
+        render_content_segment(
+            &content[split..],
+            use_tools,
+            tool_blocks,
+            lines.is_empty(),
+            &mut lines,
+            WIDTH,
+        );
+        lines
+    }
+
+    fn line_boundary_offsets(text: &str) -> Vec<usize> {
+        text.char_indices()
+            .filter(|(_, c)| *c == '\n')
+            .map(|(i, _)| i + 1)
+            .collect()
+    }
+
+    /// Line-boundary offsets that are clean render boundaries for the
+    /// prefix ending there (segment rendering is only defined there).
+    fn clean_split_offsets(text: &str, use_tools: bool) -> Vec<usize> {
+        line_boundary_offsets(text)
+            .into_iter()
+            .filter(|&split| streaming_clean_end(&text[..split], use_tools) == split)
+            .collect()
+    }
+
+    #[test]
+    fn segment_render_matches_whole_render() {
+        let texts = [
+            "# Title\n\nIntro with **bold** and `code`.\n\n- one\n- two\n\n1. first\n2. second\n\n> a quote\n\n---\n\nDone.",
+            "Para one.\n\n```rust\nfn f(x: u32) -> u32 {\n    x + 1\n}\n```\n\nAfter the block.",
+            "| a | b |\n|---|---|\n| 1 | ok |\n| 2 | ok |\n\nTrailing text.",
+            "A long line that keeps going and going and going past the width so wrapping kicks in, with **bold** and *italic* inline.",
+            "# H1\n## H2\n### H3\n\n- item with `inline`\n\n> quote\n> second quote line",
+            "Text\n\n```\nonly an opening fence",
+            "| a |\n|---|\n| 1 |",
+        ];
+        for text in texts {
+            let whole = render_whole(text, false, &[]);
+            for split in clean_split_offsets(text, false) {
+                let split_rendered = render_split(text, split, false, &[]);
+                assert_eq!(whole, split_rendered, "split at {split} in {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn segment_render_with_tools_matches_whole_render() {
+        let block = ToolBlock {
+            id: 1,
+            name: "bash".to_string(),
+            display_label: "bash — cargo test".to_string(),
+            status: ToolStatus::Success,
+            summary: "3 lines".to_string(),
+            full_output: "ok".to_string(),
+            is_expanded: false,
+        };
+        let text = "Running the tests now.\n  \u{2713} bash — cargo test\n    \u{257F} output line\n\nAll **done**.";
+        let whole = render_whole(text, true, &[block.clone()]);
+        for split in clean_split_offsets(text, true) {
+            let split_rendered = render_split(text, split, true, &[block.clone()]);
+            assert_eq!(whole, split_rendered, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn clean_end_respects_fences_tables_and_indicators() {
+        assert_eq!(streaming_clean_end("plain line\n", false), 11);
+        // Inside a code block: only the pre-fence boundary is clean.
+        assert_eq!(streaming_clean_end("text\n```\ncode\n", false), 5);
+        let fenced = "text\n```\ncode\n```\nafter\n";
+        assert_eq!(streaming_clean_end(fenced, false), fenced.len());
+        // Trailing table rows are not a clean boundary.
+        assert_eq!(streaming_clean_end("text\n| a | b |\n|---|---|\n| 1 | 2 |\n", false), 5);
+        let tabled = "text\n| a | b |\n|---|---|\n| 1 | 2 |\nafter\n";
+        assert_eq!(streaming_clean_end(tabled, false), tabled.len());
+        // Tool indicators block extension in tools mode only.
+        let text = "intro\n  \u{2713} bash — cargo test\nmore\n";
+        assert_eq!(streaming_clean_end(text, true), 6);
+        assert_eq!(streaming_clean_end(text, false), text.len());
+    }
+
+    #[test]
+    fn incremental_tail_matches_whole_render() {
+        let text = "# Section\n\nSome explanation with `inline code` and **bold** text that wraps across the line when the terminal is narrow enough to need it.\n\n```rust\nfn example_1(x: u32) -> u32 {\n    x * 1\n}\n```\n\n| a | b |\n|---|---|\n| 1 | ok |\n\nAll **12 tests** pass.";
+        let mut app = AppState::default();
+        app.streaming_text.clear();
+        // Feed the text in small deltas, rendering after each, like the
+        // live TUI does; the final lines must equal a whole render.
+        for chunk in text.as_bytes().chunks(7) {
+            app.streaming_text
+                .push_str(std::str::from_utf8(chunk).unwrap());
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            render_streaming_tail(&mut app, WIDTH, &mut lines);
+        }
+        // Finalize: render once more with the complete text.
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        render_streaming_tail(&mut app, WIDTH, &mut lines);
+        assert_eq!(lines, render_whole(text, false, &[]));
+        assert!(app.streaming_render_cache.prefix_text.len() > 0);
+    }
+
+    #[test]
+    fn incremental_tail_cache_invalidates_on_width_change() {
+        let mut app = AppState::default();
+        app.streaming_text = "hello world\n".to_string();
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        render_streaming_tail(&mut app, WIDTH, &mut lines);
+        assert_eq!(app.streaming_render_cache.width, WIDTH);
+        let mut lines2: Vec<Line<'static>> = Vec::new();
+        render_streaming_tail(&mut app, WIDTH + 20, &mut lines2);
+        assert_eq!(app.streaming_render_cache.width, WIDTH + 20);
+        assert_eq!(lines2, render_whole("hello world\n", false, &[]));
+        let _ = (Color::White, Style::default());
     }
 }
