@@ -147,6 +147,22 @@ fn sandbox_write_roots(working_dir: &Path) -> Vec<PathBuf> {
     roots
 }
 
+/// The directories a sandboxed command can read that a store must not
+/// live inside: the system roots and the toolchain homes (whose credential
+/// files hold the same tokens the environment filter strips).
+fn sandbox_read_roots() -> Vec<PathBuf> {
+    let get = |k: &str| {
+        std::env::var_os(k)
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+    };
+    let mut roots = rusty_core::sandbox::system_roots();
+    let (cargo, rustup) = rusty_core::sandbox::toolchain_homes(get, dirs::home_dir().as_deref());
+    roots.extend(cargo);
+    roots.extend(rustup);
+    roots
+}
+
 /// Build the fast provider used for background work. Returns `None` when no fast
 /// model is set, it matches the main model, or the provider cannot be created.
 /// The fast model for a registry entry. Entries saved before `fast_model`
@@ -540,22 +556,18 @@ async fn main() -> Result<()> {
              commands run with the environment allowlist and static checks only."
         );
     }
-    // Approval mode: yolo replaces the approval prompts, so it is only sound
-    // where the OS sandbox still contains commands, and never alongside a
-    // full bypass (which opts out of containment entirely).
+    // Approval mode: yolo replaces the approval prompts. It is refused for
+    // now: without the prompts nothing stops a bash command from rewriting
+    // the paths that get code execution later (.git/config, hooks, CI
+    // workflows), and the OS sandbox does not cover that on its own. It
+    // lands with the guard that checks and restores those paths around
+    // every command.
     let approval_mode: rusty_core::permissions::ApprovalMode = args.approval_mode.into();
     if approval_mode == rusty_core::permissions::ApprovalMode::Yolo {
-        if config.permission_mode == PermissionMode::BypassPermissions {
-            return Err(anyhow::anyhow!(
-                "--approval-mode yolo cannot be combined with --permissions bypass"
-            ));
-        }
-        if !rusty_core::sandbox::enforcement_available() {
-            return Err(anyhow::anyhow!(
-                "--approval-mode yolo requires OS sandbox enforcement, \
-                 which is not available on this platform yet"
-            ));
-        }
+        return Err(anyhow::anyhow!(
+            "--approval-mode yolo is not available yet: it removes the approval \
+             prompts and needs the protected-path guard that lands with it"
+        ));
     }
     // Host-chosen session ids become path segments; refuse anything else
     // before it can reach the filesystem.
@@ -568,17 +580,15 @@ async fn main() -> Result<()> {
         }
     }
     // A host-set RUSTY_HOME holds the API key and the permanent allowlist;
-    // it must not sit inside anything the agent writes to. Checked against
-    // the canonicalised paths, so a symlink cannot hide the containment.
-    if let Some(root) = rusty_core::home_isolation_violation(
+    // it must be absolute and must not sit inside anything the sandbox can
+    // write or read. Checked against the canonicalised paths, so a symlink
+    // cannot hide the containment.
+    if let Err(e) = rusty_core::home_isolation_violation(
         |k| std::env::var_os(k),
         &sandbox_write_roots(&working_dir),
+        &sandbox_read_roots(),
     ) {
-        return Err(anyhow::anyhow!(
-            "refusing to start: RUSTY_HOME is inside {}, which the agent writes to. \
-             Point RUSTY_HOME at a directory outside the workspace and the temp/toolchain roots.",
-            root.display()
-        ));
+        return Err(anyhow::anyhow!("refusing to start: {e}"));
     }
     // Where requests go: --api-base, else the active entry, else (with no
     // entry) --preset, the legacy base or OPENAI_BASE_URL. There is no

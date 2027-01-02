@@ -97,6 +97,34 @@ const SYSTEM_ROOTS: &[&str] = &[
     "/usr", "/lib", "/lib32", "/lib64", "/bin", "/sbin", "/etc", "/sys", "/dev", "/proc",
 ];
 
+/// The system roots as paths: what the startup guards check a
+/// `RUSTY_HOME` against (a store inside one would be readable by every
+/// sandboxed command).
+pub fn system_roots() -> Vec<PathBuf> {
+    SYSTEM_ROOTS.iter().map(PathBuf::from).collect()
+}
+
+/// The toolchain homes: `CARGO_HOME`/`RUSTUP_HOME` when set, else
+/// `~/.cargo`/`~/.rustup` under `home`. Their credential files hold the
+/// same tokens the environment filter strips, so the startup guards
+/// refuse to put the credential store inside one. `get` reads a path from
+/// the environment (empty means unset).
+pub fn toolchain_homes(
+    get: impl Fn(&str) -> Option<PathBuf>,
+    home: Option<&Path>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let cargo = get("CARGO_HOME").or_else(|| home.map(|h| h.join(".cargo")));
+    let rustup = get("RUSTUP_HOME").or_else(|| home.map(|h| h.join(".rustup")));
+    (cargo, rustup)
+}
+
+/// Whether a sandbox root overlaps a credential/agent-state directory:
+/// it equals the directory, sits inside it, or contains it. `starts_with`
+/// is component-wise, so `/foo` does not match `/foobar`.
+pub(crate) fn overlaps_dir(root: &Path, dir: &Path) -> bool {
+    root == dir || root.starts_with(dir) || dir.starts_with(root)
+}
+
 /// Build the plan from a working directory and the host environment.
 ///
 /// Pure: no file-system or process-environment access happens inside, so the
@@ -149,8 +177,7 @@ pub fn build_plan(
     // (extracted crate sources run build scripts on the next unsandboxed
     // build), and the homes' credential files hold the same tokens the
     // environment filter strips.
-    let cargo_home = get_path("CARGO_HOME").or_else(|| home.as_ref().map(|h| h.join(".cargo")));
-    let rustup_home = get_path("RUSTUP_HOME").or_else(|| home.as_ref().map(|h| h.join(".rustup")));
+    let (cargo_home, rustup_home) = toolchain_homes(&get_path, home.as_deref());
     let mut toolchain_roots: Vec<PathBuf> = Vec::new();
     let mut toolchain_files: Vec<PathBuf> = Vec::new();
     if let Some(ch) = &cargo_home {
@@ -660,8 +687,24 @@ pub(crate) fn canon_deep(p: &Path) -> PathBuf {
 ///    is a grant the outer rule quietly makes writable). Checked against
 ///    every write root, so a nested pair is caught whichever order it
 ///    appears in. Nesting inside a read-only root is harmless and stays.
-fn resolve_and_validate(mut plan: SandboxPlan) -> Result<SandboxPlan, String> {
+fn resolve_and_validate(plan: SandboxPlan) -> Result<SandboxPlan, String> {
+    let config_dir = crate::config::config_dir_from(|k| std::env::var_os(k));
+    let config_explicit = std::env::var_os("RUSTY_HOME").is_some_and(|v| !v.is_empty());
+    resolve_and_validate_inner(plan, &config_dir, config_explicit)
+}
+
+/// The validator with the credential store passed in explicitly (the
+/// wrapper reads it from the environment; tests name their own so the
+/// process environment never races them).
+fn resolve_and_validate_inner(
+    mut plan: SandboxPlan,
+    config_dir: &Path,
+    config_explicit: bool,
+) -> Result<SandboxPlan, String> {
     let canon = |p: &Path| canon_deep(p);
+    // The store is compared against canonicalised roots (on some systems
+    // /etc canonicalises to a private prefix), so canonicalise it too.
+    let config_dir = canon(config_dir);
 
     plan.working_dir = canon(&plan.working_dir);
     let home = plan
@@ -780,6 +823,21 @@ fn resolve_and_validate(mut plan: SandboxPlan) -> Result<SandboxPlan, String> {
         };
 
         for r in all_paths(&plan) {
+            // A host-set credential store is never granted, in any root
+            // class and in both containment directions: a root that
+            // contains it would make the API key readable by every
+            // sandboxed command. (The startup guard already refuses such
+            // a layout; this is the belt.) The home-derived defaults stay
+            // under the system-root exemption below — a home directory
+            // located under `/usr` is a pathological layout that must not
+            // break all use.
+            if config_explicit && overlaps_dir(r, &config_dir) {
+                return Err(format!(
+                    "refusing sandbox root {}: it overlaps the credential store {}",
+                    r.display(),
+                    config_dir.display()
+                ));
+            }
             if SYSTEM_ROOTS.iter().any(|s| r == Path::new(s)) {
                 continue;
             }
@@ -790,12 +848,14 @@ fn resolve_and_validate(mut plan: SandboxPlan) -> Result<SandboxPlan, String> {
                     r.display()
                 ));
             }
-            // Credential and agent state: never granted, even when an
-            // environment value names them as a toolchain home.
-            for d in [h.join(".ssh"), h.join(".rusty")] {
-                if r == &d || r.starts_with(&d) {
+            // Credential and agent state under home: never granted, even
+            // when an environment value names them as a toolchain home.
+            // Both containment directions, and the resolved settings
+            // directory alongside the fixed names.
+            for d in [h.join(".ssh"), h.join(".rusty"), config_dir.clone()] {
+                if overlaps_dir(r, &d) {
                     return Err(format!(
-                        "refusing sandbox root {}: it lands inside {}",
+                        "refusing sandbox root {}: it overlaps the credential directory {}",
                         r.display(),
                         d.display()
                     ));
@@ -1640,6 +1700,27 @@ mod tests {
     }
 
     #[test]
+    fn validate_refuses_a_root_overlapping_an_explicit_credential_store() {
+        // A host-set store inside a system root: the belt runs before the
+        // system-root exemption, so a read root cannot carry the API key.
+        let plan = build_plan(
+            Path::new("/work"),
+            &env(&[("HOME", "/usr/local/u")]),
+            NetworkPolicy::Denied,
+        );
+        let resolved = resolve_and_validate_inner(plan, Path::new("/etc/rusty"), true);
+        assert!(resolved.is_err(), "{:?}", resolved.err());
+        // The same store shape as a default (not host-set) keeps the
+        // documented exemption for a home under a system root.
+        let plan = build_plan(
+            Path::new("/work"),
+            &env(&[("HOME", "/usr/local/u")]),
+            NetworkPolicy::Denied,
+        );
+        assert!(resolve_and_validate_inner(plan, Path::new("/usr/local/u/.rusty"), false).is_ok());
+    }
+
+    #[test]
     fn validate_rejects_home_working_dir() {
         let l = layout();
         let plan = build_plan(&l.home, &l.env, NetworkPolicy::Denied);
@@ -2096,6 +2177,17 @@ mod tests {
         std::fs::write(&b, format!("[include]\n\tpath = {}\n", a.display())).unwrap();
         let chain = config_include_chain(&[a], &[], &[]);
         assert!(chain.len() <= 16, "{:?}", chain);
+    }
+
+    #[test]
+    fn sandbox_roots_overlapping_the_credential_dir_are_spotted_both_ways() {
+        // equals, root inside dir, dir inside root — all refusals; a
+        // sibling is not (and /foo never matches /foobar).
+        assert!(overlaps_dir(Path::new("/a/b"), Path::new("/a/b")));
+        assert!(overlaps_dir(Path::new("/a/b/c"), Path::new("/a/b")));
+        assert!(overlaps_dir(Path::new("/a"), Path::new("/a/b")));
+        assert!(!overlaps_dir(Path::new("/a/bb"), Path::new("/a/b")));
+        assert!(!overlaps_dir(Path::new("/a/b"), Path::new("/a/bb")));
     }
 
     #[cfg(unix)]

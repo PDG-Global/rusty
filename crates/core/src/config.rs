@@ -474,25 +474,49 @@ pub fn config_dir_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Path
 }
 
 /// Startup guard for a host-set `RUSTY_HOME`: the directory holds the API
-/// key and the permanent allowlist, so it must not live inside a directory
-/// the agent writes to (the working directory or a sandbox write root).
-/// Both sides are canonicalised, so a symlink cannot hide the containment;
-/// a root that does not exist yet is judged on its deepest existing
-/// ancestor plus its literal tail. Only an explicitly set `RUSTY_HOME` is
-/// checked: the default `~/.rusty` keeps today's behaviour for people who
-/// run Rusty from their home directory.
+/// key and the permanent allowlist, so it must be an absolute path (a
+/// relative one would land inside whatever the workspace happens to be)
+/// and must not live inside anything the sandbox grants — a write root
+/// (the working directory, the temp root, a toolchain target dir) or a
+/// read root (the system roots, the toolchain homes). Both sides are
+/// canonicalised, so a symlink cannot hide the containment; a root that
+/// does not exist yet is judged on its deepest existing ancestor plus its
+/// literal tail. Only an explicitly set `RUSTY_HOME` is checked: the
+/// default `~/.rusty` keeps today's behaviour for people who run Rusty
+/// from their home directory.
 ///
-/// Returns the root the home directory sits inside, if any.
+/// Returns an error naming the violation, if any.
 pub fn home_isolation_violation(
     get: impl Fn(&str) -> Option<std::ffi::OsString>,
     write_roots: &[PathBuf],
-) -> Option<PathBuf> {
-    let raw = get("RUSTY_HOME").filter(|h| !h.is_empty())?;
-    let home = crate::sandbox::canon_deep(Path::new(&raw));
-    write_roots
-        .iter()
-        .map(|r| crate::sandbox::canon_deep(r))
-        .find(|root| home.starts_with(root))
+    read_roots: &[PathBuf],
+) -> Result<(), String> {
+    let Some(raw) = get("RUSTY_HOME").filter(|h| !h.is_empty()) else {
+        return Ok(());
+    };
+    let raw = PathBuf::from(raw);
+    if !raw.is_absolute() {
+        return Err(format!(
+            "RUSTY_HOME must be an absolute path, got {}",
+            raw.display()
+        ));
+    }
+    let home = crate::sandbox::canon_deep(&raw);
+    for (kind, roots) in [("written", write_roots), ("read", read_roots)] {
+        for root in roots {
+            let root = crate::sandbox::canon_deep(root);
+            if home.starts_with(&root) {
+                return Err(format!(
+                    "RUSTY_HOME ({}) is inside {}, which the agent can {kind}. \
+                     Point RUSTY_HOME at a directory outside the workspace, \
+                     the temp and toolchain roots and the system roots.",
+                    home.display(),
+                    root.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A session id becomes part of a filesystem path
@@ -1149,6 +1173,7 @@ mod tests {
         std::fs::create_dir(&outside).unwrap();
         std::fs::create_dir(work.join("state")).unwrap();
         let roots = vec![work.clone()];
+        let no_reads: Vec<PathBuf> = Vec::new();
         let get = |v: &str| -> Option<OsString> {
             if v == "RUSTY_HOME" {
                 Some(OsString::from(work.join("state").as_os_str()))
@@ -1157,7 +1182,7 @@ mod tests {
             }
         };
         // inside the working directory: refused
-        assert!(home_isolation_violation(get, &roots).is_some());
+        assert!(home_isolation_violation(get, &roots, &no_reads).is_err());
         // a symlink cannot hide the containment
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(work.join("state"), &link).unwrap();
@@ -1168,7 +1193,7 @@ mod tests {
                 None
             }
         };
-        assert!(home_isolation_violation(get_link, &roots).is_some());
+        assert!(home_isolation_violation(get_link, &roots, &no_reads).is_err());
         // outside every root: fine
         let get_out = |v: &str| -> Option<OsString> {
             if v == "RUSTY_HOME" {
@@ -1177,9 +1202,48 @@ mod tests {
                 None
             }
         };
-        assert!(home_isolation_violation(get_out, &roots).is_none());
+        assert!(home_isolation_violation(get_out, &roots, &no_reads).is_ok());
         // unset: no check, today's behaviour for the default ~/.rusty
-        assert!(home_isolation_violation(|_| None, &roots).is_none());
+        assert!(home_isolation_violation(|_| None, &roots, &no_reads).is_ok());
+    }
+
+    #[test]
+    fn home_isolation_refuses_a_relative_home() {
+        use std::ffi::OsString;
+        // `RUSTY_HOME=state` with no such directory yet: it would be
+        // created inside whatever the workspace happens to be.
+        let get = |v: &str| -> Option<OsString> {
+            if v == "RUSTY_HOME" {
+                Some(OsString::from("state"))
+            } else {
+                None
+            }
+        };
+        assert!(home_isolation_violation(get, &[], &[]).is_err());
+    }
+
+    #[test]
+    fn home_isolation_refuses_a_home_inside_a_read_root() {
+        use std::ffi::OsString;
+        // `RUSTY_HOME=/etc/rusty` (or under a toolchain home) would make
+        // the API key readable by every sandboxed command.
+        let get = |v: &str| -> Option<OsString> {
+            if v == "RUSTY_HOME" {
+                Some(OsString::from("/etc/rusty"))
+            } else {
+                None
+            }
+        };
+        let reads = vec![PathBuf::from("/etc"), PathBuf::from("/usr")];
+        assert!(home_isolation_violation(get, &[], &reads).is_err());
+        let get_ok = |v: &str| -> Option<OsString> {
+            if v == "RUSTY_HOME" {
+                Some(OsString::from("/srv/rusty"))
+            } else {
+                None
+            }
+        };
+        assert!(home_isolation_violation(get_ok, &[], &reads).is_ok());
     }
 
     // ── session id validation ───────────────────────────────────────
