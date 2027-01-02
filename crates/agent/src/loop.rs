@@ -68,6 +68,26 @@ pub enum ToolStatus {
 
 /// Callback for tool execution status — receives name and status
 pub type ToolCallback = Box<dyn Fn(&str, ToolStatus) + Send + Sync>;
+
+/// Structured tool event with the call's id — for machine-readable
+/// consumers that must correlate a tool use with its result.
+pub enum ToolEvent {
+    Started {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
+    Finished {
+        id: String,
+        name: String,
+        output: String,
+        is_error: bool,
+    },
+}
+
+/// Callback for structured tool events — receives start/finish events
+/// carrying the call's id, in execution order.
+pub type ToolEventCallback = Box<dyn Fn(ToolEvent) + Send + Sync>;
 /// Callback for token usage updates — receives (total_input, total_output, current_context_tokens, cached_tokens)
 pub type UsageCallback = Box<dyn Fn(u32, u32, u32, u32) + Send + Sync>;
 /// Callback for thinking level changes
@@ -171,6 +191,7 @@ pub struct AgentCallbacks<'a> {
     pub on_text: Option<&'a TextCallback>,
     pub on_thinking: Option<&'a ThinkingCallback>,
     pub on_tool: Option<&'a ToolCallback>,
+    pub on_tool_event: Option<&'a ToolEventCallback>,
     pub on_usage: Option<&'a UsageCallback>,
     pub on_thinking_level: Option<&'a ThinkingLevelCallback>,
     pub on_question: Option<&'a QuestionCallback>,
@@ -785,6 +806,7 @@ impl Agent {
             on_text,
             on_thinking,
             on_tool,
+            on_tool_event,
             on_usage,
             on_thinking_level,
             on_question: _,
@@ -1417,6 +1439,14 @@ impl Agent {
                             arguments: tc.arguments.clone(),
                         });
                     }
+                    if let Some(cb) = on_tool_event {
+                        cb(ToolEvent::Started {
+                            id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            input: serde_json::from_str(&tc.arguments)
+                                .unwrap_or_else(|_| serde_json::Value::String(tc.arguments.clone())),
+                        });
+                    }
 
                     // exit_plan_mode is handled by the loop itself (approval flow).
                     if tc.name == "exit_plan_mode" {
@@ -1469,6 +1499,14 @@ impl Agent {
                                 output: dup_result.content.clone(),
                             });
                         }
+                        if let Some(cb) = on_tool_event {
+                            cb(ToolEvent::Finished {
+                                id: tc.id.clone(),
+                                name: tc.name.clone(),
+                                output: dup_result.content.clone(),
+                                is_error: false,
+                            });
+                        }
                         self.messages.push(Message::user_blocks(vec![
                             ContentBlock::ToolResult {
                                 tool_use_id: tc.id.clone(),
@@ -1512,6 +1550,14 @@ impl Agent {
                                     output: content.clone(),
                                 });
                             }
+                            if let Some(cb) = on_tool_event {
+                                cb(ToolEvent::Finished {
+                                    id: tc.id.clone(),
+                                    name: tc.name.clone(),
+                                    output: content.clone(),
+                                    is_error: true,
+                                });
+                            }
                             self.messages.push(Message::user_blocks(vec![
                                 ContentBlock::ToolResult {
                                     tool_use_id: tc.id.clone(),
@@ -1533,6 +1579,14 @@ impl Agent {
                                 output: tool_result.content.clone(),
                             });
                         }
+                    }
+                    if let Some(cb) = on_tool_event {
+                        cb(ToolEvent::Finished {
+                            id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            output: tool_result.content.clone(),
+                            is_error: tool_result.is_error,
+                        });
                     }
 
                     // Truncate large tool outputs before storing in history.
