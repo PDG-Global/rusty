@@ -13,6 +13,7 @@
 pub fn git_safety_env(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
     let count = get("GIT_CONFIG_COUNT")
         .and_then(|c| c.trim().parse::<usize>().ok())
+        .filter(|c| *c < usize::MAX)
         .unwrap_or(0);
     vec![
         (
@@ -47,5 +48,7 @@ mod tests {
         // A count git itself would reject is treated as none.
         let junk = git_safety_env(|k| (k == "GIT_CONFIG_COUNT").then(|| "x".to_string()));
         assert_eq!(junk[0].0, "GIT_CONFIG_KEY_0");
+        let huge = git_safety_env(|k| (k == "GIT_CONFIG_COUNT").then(|| usize::MAX.to_string()));
+        assert_eq!(huge[0].0, "GIT_CONFIG_KEY_0");
     }
 }
