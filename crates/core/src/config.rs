@@ -409,11 +409,14 @@ impl Config {
             .or_else(|| std::env::var("RUSTY_API_KEY").ok())
     }
 
-    pub fn resolve_api_base(&self) -> String {
+    /// The endpoint to use when no registry entry is active: the configured
+    /// base, else `OPENAI_BASE_URL`. There is no built-in default, so a key
+    /// is never sent to a provider the user didn't choose.
+    pub fn resolve_api_base(&self) -> Option<String> {
         self.api_base
             .clone()
             .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
-            .unwrap_or_else(|| "https://token-plan-cn.xiaomimimo.com/v1".to_string())
+            .filter(|b| !b.trim().is_empty())
     }
 
     /// Return the effective context window for this config's model.
@@ -542,6 +545,40 @@ impl Default for Settings {
 }
 
 
+/// `scheme://host:port` of a base URL: where a request (and its key) goes.
+/// Parsed with the same WHATWG parser reqwest uses, so it names the host
+/// reqwest will actually connect to (a `\` counts as `/`, `user@` is
+/// dropped, the default port is filled in). `None` if it doesn't parse as
+/// an http(s) URL with a host: such a URL matches nothing.
+pub fn api_origin(base: &str) -> Option<String> {
+    let url = reqwest::Url::parse(base.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    let port = url.port_or_known_default()?;
+    Some(format!("{}://{}:{}", url.scheme(), host, port))
+}
+
+/// `RUSTY_API_KEY`, if set: an explicit choice that goes wherever Rusty is
+/// pointed.
+pub fn rusty_env_key() -> Option<String> {
+    std::env::var("RUSTY_API_KEY").ok().filter(|k| !k.is_empty())
+}
+
+/// A shell-wide `OPENAI_API_KEY`, but only for OpenAI's own API or the
+/// `OPENAI_BASE_URL` exported alongside it. Other providers never get it.
+pub fn openai_env_key_for(base: &str) -> Option<String> {
+    let key = std::env::var("OPENAI_API_KEY").ok().filter(|k| !k.is_empty())?;
+    let target = api_origin(base)?;
+    let allowed = api_origin("https://api.openai.com").as_ref() == Some(&target)
+        || std::env::var("OPENAI_BASE_URL")
+            .ok()
+            .and_then(|b| api_origin(&b))
+            .is_some_and(|b| b == target);
+    allowed.then_some(key)
+}
+
 /// The host (and port) of a base URL, for comparing where requests go.
 fn url_host(base: &str) -> &str {
     let rest = base.split_once("://").map_or(base, |(_, r)| r);
@@ -560,6 +597,11 @@ impl Settings {
         };
         settings.migrate();
         settings.fixup();
+        // A move to another host is written back, so it's reported once
+        // rather than on every start.
+        if !settings.notices.is_empty() && path.exists() {
+            let _ = settings.save().await;
+        }
         Ok(settings)
     }
 
@@ -568,6 +610,11 @@ impl Settings {
     pub fn migrate(&mut self) {
         if !self.models.is_empty() {
             return; // already migrated
+        }
+        // Nothing to migrate: leave the registry empty rather than invent an
+        // entry (and an endpoint) the user never chose.
+        if self.api_key.is_none() && self.api_base.is_none() && self.default_model.is_none() {
+            return;
         }
         let model_name = self.default_model.clone().unwrap_or_else(|| "mimo-v2.5-pro".to_string());
         let api_base = self.api_base.clone()
@@ -725,48 +772,52 @@ impl Settings {
     }
 
     /// Resolve the API key for the active model entry.
-    ///
-    /// Priority: per-model key in `api_keys` → env `OPENAI_API_KEY` → env `RUSTY_API_KEY`.
     pub fn resolve_active_api_key(&self) -> Option<String> {
         self.resolve_api_key_for(&self.active_model)
     }
 
-    /// Resolve the API key for a specific model entry by name.
-    ///
-    /// Priority: env vars → per-model key in `api_keys` → OS keyring → legacy flat `api_key`.
+    /// The key to send to the entry called `name`: `RUSTY_API_KEY`, then a
+    /// shell-wide `OPENAI_API_KEY` if the entry is OpenAI's API (or the
+    /// `OPENAI_BASE_URL` it was exported with), then the key saved for it.
     pub fn resolve_api_key_for(&self, name: &str) -> Option<String> {
-        // Priority 1: Environment variables
-        for var in &["RUSTY_API_KEY", "OPENAI_API_KEY"] {
-            if let Ok(val) = std::env::var(var) {
-                if !val.is_empty() {
-                    return Some(val);
-                }
-            }
+        if let Some(key) = rusty_env_key() {
+            return Some(key);
         }
-
-        // Priority 2: Per-model key in settings file
-        if let Some(key) = self.api_keys.get(name).cloned() {
-            if !key.is_empty() {
+        if let Some(entry) = self.models.iter().find(|m| m.name == name) {
+            if let Some(key) = openai_env_key_for(&entry.api_base) {
                 return Some(key);
             }
         }
+        self.saved_key_for(name)
+    }
 
-        // Priority 3: OS Keyring
+    /// The key saved for the entry called `name`: its `api_keys` entry, or
+    /// for the active entry the OS keyring or legacy flat key (which were
+    /// saved for it). Never a key saved for another entry.
+    pub fn saved_key_for(&self, name: &str) -> Option<String> {
+        if let Some(key) = self.api_keys.get(name).filter(|k| !k.is_empty()) {
+            return Some(key.clone());
+        }
+        if name != self.active_model {
+            return None;
+        }
         #[cfg(feature = "os-keyring")]
         if self.credential_store == CredentialStore::Keyring {
             if let Some(key) = crate::credentials::CredentialManager::get_from_keyring() {
                 return Some(key);
             }
         }
+        self.api_key.clone().filter(|k| !k.is_empty())
+    }
 
-        // Priority 4: Legacy flat api_key
-        if let Some(ref key) = self.api_key {
-            if !key.is_empty() {
-                return Some(key.clone());
-            }
-        }
-
-        None
+    /// A key saved for any entry on the same origin (scheme, host and port)
+    /// as `base`, for when no entry is in use there.
+    pub fn saved_key_for_origin(&self, base: &str) -> Option<String> {
+        let target = api_origin(base)?;
+        self.models
+            .iter()
+            .filter(|m| api_origin(&m.api_base).as_ref() == Some(&target))
+            .find_map(|m| self.saved_key_for(&m.name))
     }
 
     /// Set the API key for a specific model entry in `api_keys`.
@@ -835,6 +886,15 @@ pub async fn remove_permanent_permission(tool_key: &str) -> anyhow::Result<bool>
 mod tests {
     use super::*;
 
+    /// Settings from before the model registry: a key for the old default
+    /// endpoint, which `migrate()` turns into a "default" entry.
+    fn legacy_settings() -> Settings {
+        Settings {
+            api_key: Some("sk-legacy".into()),
+            ..Settings::default()
+        }
+    }
+
     // ── Config::default ──────────────────────────────────────────────
 
     #[test]
@@ -874,21 +934,20 @@ mod tests {
             api_base: Some("https://custom.api/v1".into()),
             ..Config::default()
         };
-        assert_eq!(cfg.resolve_api_base(), "https://custom.api/v1");
+        assert_eq!(cfg.resolve_api_base().as_deref(), Some("https://custom.api/v1"));
     }
 
     #[test]
-    fn resolve_api_base_defaults_to_xiaomi() {
-        // When no explicit base and no env var, should return the default
+    fn resolve_api_base_has_no_built_in_default() {
         let cfg = Config {
             api_base: None,
             ..Config::default()
         };
-        // We can't easily unset env vars in tests, but we can verify
-        // the default value is well-formed
-        let base = cfg.resolve_api_base();
-        assert!(base.starts_with("https://"), "base should be HTTPS: {base}");
-        assert!(base.ends_with("/v1") || base.contains("/v1/"), "base should point to v1: {base}");
+        // Only OPENAI_BASE_URL can supply one; there is no provider default.
+        assert_eq!(
+            cfg.resolve_api_base(),
+            std::env::var("OPENAI_BASE_URL").ok().filter(|b| !b.trim().is_empty())
+        );
     }
 
     // ── Config::path helpers ─────────────────────────────────────────
@@ -1050,15 +1109,24 @@ mod tests {
     }
 
     #[test]
-    fn migrate_defaults_when_no_legacy_values() {
+    fn migrate_leaves_a_fresh_config_empty() {
+        // No legacy values: no entry (and no endpoint) is invented.
         let mut settings = Settings::default();
         settings.migrate();
+        assert!(settings.models.is_empty());
+        assert!(settings.active_model_entry().is_none());
+    }
 
+    #[test]
+    fn migrate_keeps_a_legacy_key_on_the_old_default_endpoint() {
+        // Before the registry, a bare key meant the built-in Xiaomi endpoint.
+        let mut settings = Settings {
+            api_key: Some("sk-legacy".into()),
+            ..Settings::default()
+        };
+        settings.migrate();
         assert_eq!(settings.models.len(), 1);
-        let entry = &settings.models[0];
-        assert_eq!(entry.name, "default");
-        assert_eq!(entry.model, "mimo-v2.5-pro");
-        assert_eq!(entry.api_base, "https://token-plan-cn.xiaomimimo.com/v1");
+        assert_eq!(settings.models[0].api_base, "https://token-plan-cn.xiaomimimo.com/v1");
     }
 
     #[test]
@@ -1094,7 +1162,10 @@ mod tests {
 
     #[test]
     fn active_model_entry_returns_correct_entry() {
-        let mut settings = Settings::default();
+        let mut settings = Settings {
+            api_base: Some("https://api.example.com/v1".into()),
+            ..Settings::default()
+        };
         settings.migrate();
         assert!(settings.active_model_entry().is_some());
         assert_eq!(settings.active_model_entry().unwrap().name, "default");
@@ -1111,7 +1182,7 @@ mod tests {
 
     #[test]
     fn switch_active_model_works() {
-        let mut settings = Settings::default();
+        let mut settings = legacy_settings();
         settings.migrate();
         settings.add_model(ModelEntry {
             group: "OpenAI".into(),
@@ -1135,7 +1206,7 @@ mod tests {
 
     #[test]
     fn switch_active_model_rejects_unknown_name() {
-        let mut settings = Settings::default();
+        let mut settings = legacy_settings();
         settings.migrate();
         assert!(!settings.switch_active_model("nonexistent"));
         assert_eq!(settings.active_model, "default");
@@ -1143,7 +1214,7 @@ mod tests {
 
     #[test]
     fn add_model_replaces_existing_with_same_name() {
-        let mut settings = Settings::default();
+        let mut settings = legacy_settings();
         settings.migrate();
 
         let updated = ModelEntry {
@@ -1169,7 +1240,7 @@ mod tests {
 
     #[test]
     fn remove_model_prevents_removing_active() {
-        let mut settings = Settings::default();
+        let mut settings = legacy_settings();
         settings.migrate();
 
         // Cannot remove active model
@@ -1179,7 +1250,7 @@ mod tests {
 
     #[test]
     fn remove_model_removes_inactive_entry() {
-        let mut settings = Settings::default();
+        let mut settings = legacy_settings();
         settings.migrate();
         settings.add_model(ModelEntry {
             group: "OpenAI".into(),
@@ -1204,7 +1275,7 @@ mod tests {
 
     #[test]
     fn resolve_active_api_key_from_per_model_map() {
-        let mut settings = Settings::default();
+        let mut settings = legacy_settings();
         settings.migrate();
         settings.set_api_key("default", "sk-per-model".into());
 
@@ -1398,6 +1469,47 @@ mod tests {
         settings.fixup();
         assert_eq!(settings.models[0].api_base, "https://api.z.ai/api/coding/paas/v4");
         assert!(settings.notices.is_empty());
+    }
+
+    #[test]
+    fn api_origin_compares_scheme_host_and_port() {
+        let o = |b: &str| api_origin(b);
+        assert_eq!(o("https://API.OpenAI.com/v1").as_deref(), Some("https://api.openai.com:443"));
+        assert_eq!(o("https://api.openai.com:443/v2").as_deref(), Some("https://api.openai.com:443"));
+        assert_eq!(o("http://user@local-llm:8000/v1").as_deref(), Some("http://local-llm:8000"));
+        assert_eq!(o("http://local-llm/v1").as_deref(), Some("http://local-llm:80"));
+        assert_ne!(o("http://example.com"), o("https://example.com"));
+        assert_ne!(o("https://example.com:8443"), o("https://example.com"));
+        // reqwest reads `\` as `/`, so this connects to evil.example, and
+        // its origin has to say so.
+        assert_eq!(
+            o("https://evil.example\\@api.openai.com/v1").as_deref(),
+            Some("https://evil.example:443")
+        );
+        // Not an http(s) URL with a host: matches nothing.
+        assert_eq!(o("api.openai.com/v1"), None);
+        assert_eq!(o("file:///etc/passwd"), None);
+        assert_eq!(o(""), None);
+    }
+
+    #[test]
+    fn saved_keys_stay_with_their_entry() {
+        let mut settings = legacy_settings();
+        settings.migrate(); // "default" entry, legacy key moved to it
+        settings.models.push(entry_at("other", ProviderType::OpenAI, "https://other.example/v1", "m"));
+        settings.api_keys.insert("other".into(), "other-key".into());
+        assert_eq!(settings.saved_key_for("other").as_deref(), Some("other-key"));
+        assert_eq!(settings.saved_key_for("default").as_deref(), Some("sk-legacy"));
+        // A name with no key of its own gets nothing, not another entry's key.
+        settings.models.push(entry_at("bare", ProviderType::OpenAI, "https://bare.example/v1", "m"));
+        assert_eq!(settings.saved_key_for("bare"), None);
+        // By origin: only an entry on the same scheme, host and port.
+        assert_eq!(
+            settings.saved_key_for_origin("https://other.example/v2").as_deref(),
+            Some("other-key")
+        );
+        assert_eq!(settings.saved_key_for_origin("http://other.example/v1"), None);
+        assert_eq!(settings.saved_key_for_origin("https://api.openai.com/v1"), None);
     }
 
     #[test]

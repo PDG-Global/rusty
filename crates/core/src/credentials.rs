@@ -4,13 +4,11 @@
 //! Tiered credential management for API keys.
 //!
 //! Storage priority:
-//! 1. Environment variables (`RUSTY_API_KEY`, `OPENAI_API_KEY`)
+//! 1. Environment variables (`RUSTY_API_KEY`; `OPENAI_API_KEY` only for OpenAI's API)
 //! 2. OS Keyring (macOS Keychain, Windows Credential Manager, Linux Secret Service)
 //! 3. Settings file fallback (`~/.rusty/settings.json`)
 
-use crate::{RustyError, Settings};
-#[cfg(feature = "os-keyring")]
-use crate::CredentialStore;
+use crate::RustyError;
 
 #[cfg(feature = "os-keyring")]
 use crate::credentials::keyring_impl::Entry;
@@ -63,54 +61,6 @@ impl CredentialManager {
         false
     }
 
-    /// Resolve API key using the tiered priority chain:
-    ///
-    /// 1. Environment variable (`RUSTY_API_KEY` or `OPENAI_API_KEY`)
-    /// 2. OS Keyring (if `credential_store` is `Keyring`)
-    /// 3. Settings file (`api_key` field)
-    ///
-    /// Note: The CLI's `--api-key` argument is handled by clap *before* this
-    /// method is called — it arrives via the settings merge in `main.rs`.
-    /// This method adds keyring as a higher-priority source.
-    /// API key from `RUSTY_API_KEY`, then `OPENAI_API_KEY`. Empty values are ignored.
-    pub fn env_api_key() -> Option<String> {
-        ["RUSTY_API_KEY", "OPENAI_API_KEY"]
-            .iter()
-            .filter_map(|var| std::env::var(var).ok())
-            .find(|val| !val.is_empty())
-    }
-
-    pub fn resolve_api_key(settings: &Settings) -> Option<String> {
-        // Priority 1: Environment variables (check directly, clap only captures OPENAI_API_KEY)
-        if let Some(key) = Self::env_api_key() {
-            return Some(key);
-        }
-
-        // Priority 2: OS Keyring (only available with os-keyring feature)
-        // Keyring takes precedence over settings file to avoid storing secrets on disk.
-        #[cfg(feature = "os-keyring")]
-        if settings.credential_store == CredentialStore::Keyring {
-            if let Some(key) = Self::get_from_keyring() {
-                return Some(key);
-            }
-        }
-
-        // Priority 3: Per-model keys in settings file
-        for key in settings.api_keys.values() {
-            if !key.is_empty() {
-                return Some(key.clone());
-            }
-        }
-
-        // Priority 4: Legacy flat api_key
-        if let Some(ref key) = settings.api_key {
-            if !key.is_empty() {
-                return Some(key.clone());
-            }
-        }
-
-        None
-    }
 
     /// Retrieve the API key from the OS keyring.
     #[cfg(feature = "os-keyring")]
