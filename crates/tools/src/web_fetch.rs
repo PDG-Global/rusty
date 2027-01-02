@@ -28,6 +28,17 @@ impl WebFetchTool {
 
 // ── SSRF helpers ──────────────────────────────────────────────────────
 
+/// Parse a URL host into a literal IP if it is one. Handles the bracketed
+/// IPv6 serialization (`[::ffff:127.0.0.1]`) that a plain string parse
+/// rejects. Numeric IPv4 forms (decimal, hex, octal, short) are already
+/// normalized to dotted-quad by the URL parser before we see them.
+fn literal_ip(host: &str) -> Option<std::net::IpAddr> {
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner.parse().ok();
+    }
+    host.parse().ok()
+}
+
 /// Validate URL scheme and hostname against SSRF rules.
 /// Returns `Ok(())` if the URL passes all checks, `Err(message)` if blocked.
 fn validate_scheme_and_host(url: &reqwest::Url) -> Result<(), String> {
@@ -41,28 +52,31 @@ fn validate_scheme_and_host(url: &reqwest::Url) -> Result<(), String> {
         }
     }
 
-    // Hostname check: block localhost, local domains, and RFC 2606 reserved TLDs
     let host = url
         .host_str()
         .ok_or_else(|| "URL has no host".to_string())?;
 
-    let host_lower = host.to_ascii_lowercase();
-    if host_lower == "localhost"
-        || host_lower.ends_with(".localhost")
-        || host_lower.ends_with(".local")
-        || host_lower.ends_with(".localdomain")
-        // RFC 2606 reserved TLDs: .test, .example, .invalid
-        || host_lower.ends_with(".test")
-        || host_lower.ends_with(".example")
-        || host_lower.ends_with(".invalid")
-    {
-        return Err(format!("Blocked request to local host '{host}'."));
-    }
-
-    // Literal IP check: block private, loopback, link-local, metadata
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+    if let Some(ip) = literal_ip(host) {
+        // Literal IP check: block private, loopback, link-local, metadata.
         if is_blocked_ip(ip) {
             return Err(format!("Blocked request to private/reserved IP {ip}."));
+        }
+    } else {
+        // Hostname check: block localhost, local domains, and RFC 2606
+        // reserved TLDs. A trailing dot is the same host (`localhost.` is
+        // `localhost`), so trim it before matching.
+        let host_lower = host.to_ascii_lowercase();
+        let name = host_lower.trim_end_matches('.');
+        if name == "localhost"
+            || name.ends_with(".localhost")
+            || name.ends_with(".local")
+            || name.ends_with(".localdomain")
+            // RFC 2606 reserved TLDs: .test, .example, .invalid
+            || name.ends_with(".test")
+            || name.ends_with(".example")
+            || name.ends_with(".invalid")
+        {
+            return Err(format!("Blocked request to local host '{host}'."));
         }
     }
 
@@ -74,7 +88,9 @@ fn validate_scheme_and_host(url: &reqwest::Url) -> Result<(), String> {
 ///
 /// This is the core DNS-rebinding defence: the client's `resolve()` maps the
 /// hostname to the exact IP we validated, so a subsequent DNS change by an
-/// attacker cannot redirect the actual TCP connection.
+/// attacker cannot redirect the actual TCP connection. Proxy environment
+/// variables are deliberately ignored (`no_proxy`): a forward proxy performs
+/// its own name resolution, which would silently defeat the pin.
 ///
 /// Returns `Err(message)` if DNS fails or any resolved IP is blocked
 /// (fail-closed).
@@ -84,35 +100,53 @@ async fn resolve_and_pin(url: &reqwest::Url) -> Result<reqwest::Client, String> 
         .ok_or_else(|| "URL has no host".to_string())?;
     let port = url.port_or_known_default().unwrap_or(443);
 
-    // Fail closed: if DNS resolution fails, block the request entirely.
-    let addrs = tokio::net::lookup_host((host, port)).await.map_err(|e| {
-        format!("DNS resolution failed for host '{host}': {e}. Request blocked for safety.")
-    })?;
+    // Literal IPs need no DNS and cannot go through `lookup_host` (it
+    // rejects the bracketed IPv6 serialization). They were validated in
+    // `validate_scheme_and_host`; re-check here so this function is safe to
+    // call on its own.
+    let ip = if let Some(ip) = literal_ip(host) {
+        ip
+    } else {
+        // Fail closed: if DNS resolution fails, block the request entirely.
+        let addrs = tokio::net::lookup_host((host, port)).await.map_err(|e| {
+            format!("DNS resolution failed for host '{host}': {e}. Request blocked for safety.")
+        })?;
 
-    let mut pinned_ip: Option<std::net::IpAddr> = None;
-    for addr in addrs {
-        if is_blocked_ip(addr.ip()) {
-            return Err(format!(
-                "Blocked: host '{host}' resolves to private/reserved IP {}.",
-                addr.ip()
-            ));
+        let mut pinned_ip: Option<std::net::IpAddr> = None;
+        for addr in addrs {
+            if is_blocked_ip(addr.ip()) {
+                return Err(format!(
+                    "Blocked: host '{host}' resolves to private/reserved IP {}.",
+                    addr.ip()
+                ));
+            }
+            if pinned_ip.is_none() {
+                pinned_ip = Some(addr.ip());
+            }
         }
-        if pinned_ip.is_none() {
-            pinned_ip = Some(addr.ip());
-        }
+
+        pinned_ip.ok_or_else(|| {
+            format!("DNS resolution for '{host}' returned no addresses.")
+        })?
+    };
+
+    if is_blocked_ip(ip) {
+        return Err(format!("Blocked: request to private/reserved IP {ip}."));
     }
-
-    let ip = pinned_ip.ok_or_else(|| {
-        format!("DNS resolution for '{host}' returned no addresses.")
-    })?;
 
     // Build a per-request client with pinned DNS to prevent DNS rebinding.
     let socket_addr = std::net::SocketAddr::new(ip, port);
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
-        .resolve(host, socket_addr)
-        .user_agent(rusty_core::rusty_user_agent())
+        .no_proxy()
+        .user_agent(rusty_core::rusty_user_agent());
+    // The DNS override only applies to named hosts; literal IPs connect
+    // directly to the validated address.
+    if literal_ip(host).is_none() {
+        builder = builder.resolve(host, socket_addr);
+    }
+    builder
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))
 }
@@ -159,7 +193,9 @@ impl Tool for WebFetchTool {
         let url_str = input["url"]
             .as_str()
             .ok_or_else(|| RustyError::Tool("Missing 'url' parameter".into()))?;
-        let max_length = input["max_length"].as_u64().unwrap_or(10000) as usize;
+        // Clamp to the body cap: an untrusted u64 must not overflow the
+        // doubling below or blow the truncation buffer.
+        let max_length = (input["max_length"].as_u64().unwrap_or(10000)).min(MAX_BODY_BYTES) as usize;
 
         // ── Parse and validate initial URL ────────────────────────────
         let url = reqwest::Url::parse(url_str)
@@ -254,7 +290,7 @@ impl Tool for WebFetchTool {
                 }
                 body.extend_from_slice(&chunk);
                 // Once we have enough for truncation, stop reading.
-                if body.len() >= max_length * 2 {
+                if body.len() >= max_length.saturating_mul(2) {
                     break;
                 }
             }
@@ -286,6 +322,11 @@ impl Tool for WebFetchTool {
 
 /// Check if an IP address is in a blocked range (private, loopback,
 /// link-local, metadata, benchmarking, 6to4 relay, multicast).
+///
+/// IPv4 addresses embedded in IPv6 forms (mapped, compatible, NAT64, 6to4)
+/// are decoded and judged by the IPv4 rules. Known residual risk:
+/// operator-chosen network-specific NAT64 prefixes outside the local-use
+/// range cannot be recognised statically.
 fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -293,6 +334,7 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
             || v4.is_private()                            // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
             || v4.is_link_local()                         // 169.254.0.0/16
             || v4.is_unspecified()                        // 0.0.0.0
+            || v4.octets()[0] == 0                        // 0.0.0.0/8 ("this network"; local delivery)
             || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)  // 100.64.0.0/10 (CGNAT)
             || (v4.octets()[0] == 192 && v4.octets()[1] == 0 && v4.octets()[2] == 2)   // 192.0.2.0/24 (TEST-NET-1)
             || (v4.octets()[0] == 198 && v4.octets()[1] == 51 && v4.octets()[2] == 100) // 198.51.100.0/24 (TEST-NET-2)
@@ -324,6 +366,43 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
                     (segments[6] & 0xFF) as u8,
                     (segments[7] >> 8) as u8,
                     (segments[7] & 0xFF) as u8,
+                );
+                return is_blocked_ip(std::net::IpAddr::V4(v4));
+            }
+            // NAT64 well-known prefix (64:ff9b::/96, RFC 6052): the low 32
+            // bits embed the IPv4 destination the NAT64 gateway translates
+            // to. On a DNS64 network an attacker's A record arrives in
+            // exactly this form, so the embedded address runs the IPv4
+            // rules; a mapping of a public destination still passes.
+            if segments[0] == 0x0064
+                && segments[1] == 0xff9b
+                && segments[2..6] == [0, 0, 0, 0]
+            {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segments[6] >> 8) as u8,
+                    (segments[6] & 0xFF) as u8,
+                    (segments[7] >> 8) as u8,
+                    (segments[7] & 0xFF) as u8,
+                );
+                return is_blocked_ip(std::net::IpAddr::V4(v4));
+            }
+            // Local-use NAT64 prefix (64:ff9b:1::/48, RFC 8215): blocked
+            // outright. It may be deployed with RFC 6052 embeddings shorter
+            // than /96 (/48, /56, /64), where the embedded IPv4 address sits
+            // in bits 48-87 rather than the low 32, so decoding the low bits
+            // would read the wrong bytes and let a private destination
+            // through. Local use is rare enough that blocking costs nothing.
+            if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+                return true;
+            }
+            // 6to4 (2002::/16, RFC 3056): bits 16-47 embed an IPv4 address
+            // a relay would tunnel to.
+            if segments[0] == 0x2002 {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segments[1] >> 8) as u8,
+                    (segments[1] & 0xFF) as u8,
+                    (segments[2] >> 8) as u8,
+                    (segments[2] & 0xFF) as u8,
                 );
                 return is_blocked_ip(std::net::IpAddr::V4(v4));
             }
@@ -490,6 +569,68 @@ mod tests {
     }
 
     #[test]
+    fn test_blocked_nat64_embedded_ipv4() {
+        // NAT64 64:ff9b::/96: the low 32 bits are the IPv4 destination the
+        // gateway translates to. The local-use 64:ff9b:1::/48 is blocked
+        // outright (shorter RFC 6052 embeddings would make low-bit decoding
+        // read the wrong bytes).
+        assert!(is_blocked_ip("64:ff9b::7f00:1".parse().unwrap()));      // 127.0.0.1
+        assert!(is_blocked_ip("64:ff9b::a00:1".parse().unwrap()));       // 10.0.0.1 hygiene-allow: SSRF regression fixture
+        assert!(is_blocked_ip("64:ff9b::a9fe:a9fe".parse().unwrap()));   // 169.254.169.254
+        assert!(is_blocked_ip("64:ff9b:1::7f00:1".parse().unwrap()));    // local-use, blocked outright
+        assert!(is_blocked_ip("64:ff9b:1::a00:1".parse().unwrap()));     // local-use, blocked outright
+        assert!(is_blocked_ip("64:ff9b:1::808:808".parse().unwrap()));   // local-use, blocked outright
+    }
+
+    #[test]
+    fn test_allowed_nat64_embedded_public() {
+        // A well-known-prefix NAT64 mapping of a public destination is a
+        // legitimate fetch on IPv6-only networks.
+        assert!(!is_blocked_ip("64:ff9b::808:808".parse().unwrap()));    // 8.8.8.8
+    }
+
+    #[test]
+    fn test_blocked_6to4_embedded_ipv4() {
+        // 6to4 2002::/16: bits 16-47 are the IPv4 address.
+        assert!(is_blocked_ip("2002:7f00:1::".parse().unwrap()));        // 127.0.0.1
+        assert!(is_blocked_ip("2002:a9fe:a9fe::".parse().unwrap()));     // 169.254.169.254
+        assert!(is_blocked_ip("2002:a00:1::".parse().unwrap()));         // 10.0.0.1 hygiene-allow: SSRF regression fixture
+    }
+
+    #[test]
+    fn test_allowed_6to4_embedded_public() {
+        assert!(!is_blocked_ip("2002:808:808::".parse().unwrap()));      // 8.8.8.8
+    }
+
+    #[test]
+    fn test_blocked_ipv4_this_network() {
+        // 0.0.0.0/8 is local delivery, not just the single unspecified addr.
+        assert!(is_blocked_ip("0.0.0.0".parse().unwrap()));
+        assert!(is_blocked_ip("0.1.2.3".parse().unwrap()));
+        assert!(is_blocked_ip("0.255.255.255".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_blocked_embedded_ipv4_via_url() {
+        // Literal-URL forms of the embedded classes must be rejected by the
+        // full validation path.
+        let cases = vec![
+            "http://[64:ff9b::7f00:1]/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[64:ff9b:1::a00:1]/",
+            "http://[2002:7f00:1::]/",
+            "http://0.1.2.3/",
+        ];
+        for c in cases {
+            let url = reqwest::Url::parse(c).unwrap();
+            assert!(
+                validate_scheme_and_host(&url).is_err(),
+                "Expected '{c}' to be blocked"
+            );
+        }
+    }
+
+    #[test]
     fn test_allowed_ipv6_public() {
         assert!(!is_blocked_ip("2606:4700:4700::1111".parse().unwrap())); // Cloudflare
     }
@@ -540,6 +681,73 @@ mod tests {
             assert!(
                 validate_scheme_and_host(&url).is_ok(),
                 "Expected '{host}' to be allowed"
+            );
+        }
+    }
+
+    // ── Literal-IP URL forms and name normalization (regression) ────
+
+    #[test]
+    fn test_blocked_ipv4_numeric_forms_via_url() {
+        // The URL parser normalizes decimal/hex/octal/short IPv4 forms to
+        // dotted-quad; the literal check must see through all of them.
+        let cases = vec![
+            "http://2130706433/",     // decimal
+            "http://0x7f000001/",     // hex
+            "http://0177.0.0.1/",     // octal
+            "http://127.1/",          // short form
+            "http://0/",              // unspecified
+            "http://127.0.0.1./",     // trailing dot
+        ];
+        for c in cases {
+            let url = reqwest::Url::parse(c).unwrap();
+            assert!(
+                validate_scheme_and_host(&url).is_err(),
+                "Expected '{c}' to be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn test_blocked_ipv6_literal_via_url() {
+        // Bracketed IPv6 literals serialize with brackets, so a string parse
+        // of the host would miss them; the parsed-host path must catch them.
+        let cases = vec![
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:10.0.0.1]/", // hygiene-allow: SSRF regression fixture
+            "http://[fe80::1]/",
+            "http://[fc00::1]/",
+        ];
+        for c in cases {
+            let url = reqwest::Url::parse(c).unwrap();
+            assert!(
+                validate_scheme_and_host(&url).is_err(),
+                "Expected '{c}' to be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn test_allowed_ipv6_literal_public() {
+        let url = reqwest::Url::parse("https://[2606:4700:4700::1111]/").unwrap();
+        assert!(validate_scheme_and_host(&url).is_ok());
+    }
+
+    #[test]
+    fn test_trailing_dot_names_blocked() {
+        // `localhost.` is `localhost`; the name check must agree.
+        let cases = vec![
+            "http://localhost./",
+            "https://sub.localhost./",
+            "http://myhost.local./", // hygiene-allow: SSRF regression fixture
+            "http://myhost.test./",
+        ];
+        for c in cases {
+            let url = reqwest::Url::parse(c).unwrap();
+            assert!(
+                validate_scheme_and_host(&url).is_err(),
+                "Expected '{c}' to be blocked"
             );
         }
     }
