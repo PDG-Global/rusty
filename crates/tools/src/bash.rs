@@ -726,6 +726,11 @@ fn check_bash_paths(command: &str, working_dir: &Path) -> Result<(), RustyError>
     Ok(())
 }
 
+/// One-time notice flag: the pending-platform sandbox warning is appended to
+/// the first sandboxed result only, never to every command.
+static PENDING_SANDBOX_NOTIFIED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub struct BashTool;
 
 #[async_trait]
@@ -791,6 +796,47 @@ impl Tool for BashTool {
         #[cfg(unix)]
         cmd.process_group(0);
 
+        // OS-level sandbox: explicit child environment plus kernel
+        // enforcement where the platform has a mechanism (design:
+        // docs/design/os-sandboxing.md). Bypass mode opts out entirely.
+        // Fail-closed: if the sandbox cannot be applied, the command does
+        // not run. Network is denied until the opt-in setting is wired.
+        let mut sandbox_note: Option<&'static str> = None;
+        if ctx.permission_mode != rusty_core::PermissionMode::BypassPermissions {
+            let canon = ctx.working_dir.canonicalize().map_err(|e| {
+                rusty_core::RustyError::Tool(format!(
+                    "Sandbox: cannot resolve working directory {}: {e}",
+                    ctx.working_dir.display()
+                ))
+            })?;
+            let host_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+                std::env::vars_os().collect();
+            let plan = rusty_core::sandbox::build_plan(
+                &canon,
+                &host_env,
+                rusty_core::sandbox::NetworkPolicy::Denied,
+            );
+            cmd.env_clear();
+            cmd.envs(plan.child_env.iter().cloned());
+            match rusty_core::sandbox::prepare_spawn(cmd.as_std_mut(), plan) {
+                Ok(rusty_core::sandbox::SandboxStatus::Enforced) => {}
+                Ok(rusty_core::sandbox::SandboxStatus::PendingPlatform) => {
+                    if !PENDING_SANDBOX_NOTIFIED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        sandbox_note = Some(
+                            "sandbox: OS-level sandboxing is not active on this platform yet; \
+                             this command ran with the environment allowlist and static path \
+                             checks only",
+                        );
+                    }
+                }
+                Err(e) => {
+                    return Err(rusty_core::RustyError::Tool(format!(
+                        "Command not executed (sandbox setup failed): {e}"
+                    )))
+                }
+            }
+        }
+
         let child = cmd
             .spawn()
             .map_err(|e| RustyError::Tool(format!("Failed to execute command: {e}")))?;
@@ -842,6 +888,9 @@ impl Tool for BashTool {
 
         if exit_code != 0 {
             result.push_str(&format!("\n(exit code: {exit_code})"));
+        }
+        if let Some(note) = sandbox_note {
+            result.push_str(&format!("\n[{note}]"));
         }
 
         Ok(ToolResult {
