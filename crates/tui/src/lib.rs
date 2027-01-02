@@ -118,7 +118,7 @@ async fn run_loop(
                     }
                 }
                 Event::Paste(text)
-                    if !app.is_streaming => {
+                    if !app.is_streaming || app.accepts_paste_while_streaming() => {
                         app.handle_bracketed_paste(text);
                     }
                 Event::Mouse(mouse_event) => {
