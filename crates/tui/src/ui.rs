@@ -632,6 +632,7 @@ fn render_content_segment(
     use_tools: bool,
     tool_blocks: &[ToolBlock],
     is_content_start: bool,
+    has_content_above: bool,
     lines: &mut Vec<Line<'static>>,
     width: usize,
 ) {
@@ -653,6 +654,7 @@ fn render_content_segment(
             lines,
             width,
             is_content_start,
+            has_content_above,
         );
     }
 }
@@ -682,19 +684,30 @@ fn render_streaming_tail(app: &mut AppState, width: usize, lines: &mut Vec<Line<
     if clean_end > cache.prefix_text.len() {
         let segment = &text[cache.prefix_text.len()..clean_end];
         let at_start = cache.prefix_lines.is_empty();
+        let has_content_above = !lines.is_empty() || !cache.prefix_lines.is_empty();
         let mut segment_lines: Vec<Line<'static>> = Vec::new();
-        render_content_segment(segment, use_tools, tool_blocks, at_start, &mut segment_lines, width);
+        render_content_segment(
+            segment,
+            use_tools,
+            tool_blocks,
+            at_start,
+            has_content_above,
+            &mut segment_lines,
+            width,
+        );
         cache.prefix_lines.extend(segment_lines);
         cache.prefix_text = text[..clean_end].to_string();
     }
     lines.extend(cache.prefix_lines.iter().cloned());
     if clean_end < text.len() {
         let at_start = cache.prefix_lines.is_empty();
+        let has_content_above = !lines.is_empty();
         render_content_segment(
             &text[clean_end..],
             use_tools,
             tool_blocks,
             at_start,
+            has_content_above,
             lines,
             width,
         );
@@ -753,10 +766,11 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
             MessageRole::System => ("! ", Style::default().fg(Color::LightYellow)),
         };
         let mut msg_lines: Vec<Line> = Vec::new();
+        let has_content_above = !lines.is_empty();
         if msg.role == MessageRole::Assistant && !msg.tool_blocks.is_empty() {
             render_content_with_tools(&msg.content, &msg.tool_blocks, prefix, base_style, &mut msg_lines, width, true);
         } else {
-            render_content(&msg.content, prefix, base_style, &mut msg_lines, width, true);
+            render_content(&msg.content, prefix, base_style, &mut msg_lines, width, true, has_content_above);
         }
         // Thin separator between messages
         msg_lines.push(Line::from(Span::styled(
@@ -935,9 +949,12 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
 /// Render content with code blocks, tables, inline markdown, and word wrapping.
 ///
 /// `is_content_start` marks a render of the very first segment of a message:
-/// only then does the first line use `prefix` and a heading at the top skip
-/// its leading blank line. Segment renders mid-message pass `false` so they
-/// compose identically with a whole-message render.
+/// only then does the first line use `prefix`. Segment renders mid-message
+/// pass `false` so they compose identically with a whole-message render.
+/// `has_content_above` records whether the shared accumulator already held
+/// lines before this render started; a heading gets its leading blank line
+/// unless it is the first thing ever rendered, which is what the
+/// pre-segment render into the shared accumulator produced.
 fn render_content(
     content: &str,
     prefix: &str,
@@ -945,6 +962,7 @@ fn render_content(
     lines: &mut Vec<Line>,
     width: usize,
     is_content_start: bool,
+    has_content_above: bool,
 ) {
     let first_indent = if is_content_start { prefix } else { "  " };
     let msg_lines: Vec<&str> = content.lines().collect();
@@ -1068,7 +1086,7 @@ fn render_content(
                 _ => base_style.fg(Color::Cyan).add_modifier(Modifier::BOLD),
             };
             // Add blank line before heading (unless it's the first content)
-            if !lines.is_empty() || !is_content_start {
+            if has_content_above || !lines.is_empty() || !is_content_start {
                 lines.push(Line::from(""));
             }
             let indent = if i == 0 { first_indent } else { "  " };
@@ -3782,8 +3800,25 @@ mod tests {
     const WIDTH: usize = 60;
 
     fn render_whole(content: &str, use_tools: bool, tool_blocks: &[ToolBlock]) -> Vec<Line<'static>> {
+        render_whole_above(content, use_tools, tool_blocks, false)
+    }
+
+    fn render_whole_above(
+        content: &str,
+        use_tools: bool,
+        tool_blocks: &[ToolBlock],
+        has_content_above: bool,
+    ) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
-        render_content_segment(content, use_tools, tool_blocks, true, &mut lines, WIDTH);
+        render_content_segment(
+            content,
+            use_tools,
+            tool_blocks,
+            true,
+            has_content_above,
+            &mut lines,
+            WIDTH,
+        );
         lines
     }
 
@@ -3800,6 +3835,7 @@ mod tests {
             use_tools,
             tool_blocks,
             true,
+            false,
             &mut first,
             WIDTH,
         );
@@ -3809,6 +3845,7 @@ mod tests {
             use_tools,
             tool_blocks,
             lines.is_empty(),
+            !lines.is_empty(),
             &mut lines,
             WIDTH,
         );
@@ -3905,6 +3942,51 @@ mod tests {
         render_streaming_tail(&mut app, WIDTH, &mut lines);
         assert_eq!(lines, render_whole(text, false, &[]));
         assert!(app.streaming_render_cache.prefix_text.len() > 0);
+    }
+
+    #[test]
+    fn heading_first_message_keeps_blank_line_when_content_above() {
+        // Base behaviour: a heading-first message rendered into a shared
+        // accumulator that already held content gets a leading blank line.
+        let text = "# Heading\nBody text.";
+        let above = render_whole_above(text, false, &[], true);
+        assert_eq!(above.first().map(Line::to_string), Some(String::new()));
+        let first = render_whole_above(text, false, &[], false);
+        assert_ne!(first.first().map(Line::to_string), Some(String::new()));
+        // Split renders with content above compose identically.
+        let split = render_split_above(text, "# Heading\n".len(), false, &[], true);
+        assert_eq!(above, split);
+    }
+
+    fn render_split_above(
+        content: &str,
+        split: usize,
+        use_tools: bool,
+        tool_blocks: &[ToolBlock],
+        has_content_above: bool,
+    ) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        let mut first = Vec::new();
+        render_content_segment(
+            &content[..split],
+            use_tools,
+            tool_blocks,
+            true,
+            has_content_above,
+            &mut first,
+            WIDTH,
+        );
+        lines.extend(first);
+        render_content_segment(
+            &content[split..],
+            use_tools,
+            tool_blocks,
+            lines.is_empty(),
+            !lines.is_empty(),
+            &mut lines,
+            WIDTH,
+        );
+        lines
     }
 
     #[test]
