@@ -12,7 +12,7 @@ Slash commands are special commands you can type in the input box (both TUI and 
 
 | Command | Aliases | Description |
 |---------|---------|-------------|
-| `/help` | `/h`, `/?` | List all available commands |
+| `/help` | `/h`, `/?` | List the commands by group; in TUI mode, also the main keys |
 | `/init` | | Generate an AGENTS.md file for the current codebase |
 | `/resume` | `/r` | Resume a saved session (interactive picker in TUI mode) |
 | `/sessions` | `/s` | List all saved sessions |
@@ -77,7 +77,7 @@ Shows the installed version and checks whether a newer release is available.
 
 ### /resume
 
-In TUI mode, displays an interactive picker to browse and select from saved sessions. In stdin REPL mode, lists the saved sessions and asks for a number.
+In TUI mode, opens a picker of saved sessions. Each one shows its title (its name, or the first prompt you typed), when it was last used and its model; the one under the cursor also shows its message count and short ID. Use the arrow keys and enter to resume one. In stdin REPL mode, lists the saved sessions and asks for a number.
 
 ### /init
 
