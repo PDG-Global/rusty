@@ -29,6 +29,8 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::info;
 
+mod stream_json;
+
 #[derive(Parser, Debug)]
 #[command(name = "rusty", version, about = "Lightweight AI coding agent")]
 struct Args {
@@ -118,6 +120,22 @@ struct Args {
     /// No TUI, just print responses
     #[arg(long)]
     headless: bool,
+
+    /// Input format: `stream-json` speaks the host-driven protocol
+    /// (docs/design/oar-stream-json.md). Must be paired with
+    /// `--output-format stream-json`.
+    #[arg(long, value_enum, conflicts_with_all = ["prompt", "headless", "setup", "list_sessions"])]
+    input_format: Option<StreamJsonFormatArg>,
+
+    /// Output format: `stream-json` speaks the host-driven protocol.
+    /// Must be paired with `--input-format stream-json`.
+    #[arg(long, value_enum, conflicts_with_all = ["prompt", "headless", "setup", "list_sessions"])]
+    output_format: Option<StreamJsonFormatArg>,
+
+    /// Seconds to wait for a host approval answer in stream-json mode
+    /// before denying (fail-closed).
+    #[arg(long, default_value_t = 120)]
+    approval_timeout: u64,
 
     /// Run the interactive first-run setup wizard
     #[arg(long)]
@@ -229,6 +247,14 @@ enum PermissionModeArg {
 enum ApprovalModeArg {
     Default,
     Yolo,
+}
+
+/// The only wire format stream-json mode speaks. Any other value is
+/// rejected by clap.
+#[derive(clap::ValueEnum, Clone, Debug)]
+enum StreamJsonFormatArg {
+    #[value(name = "stream-json")]
+    StreamJson,
 }
 
 impl From<ApprovalModeArg> for rusty_core::permissions::ApprovalMode {
@@ -368,13 +394,20 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
+    // Stream-json mode needs both format flags together.
+    if args.input_format.is_some() != args.output_format.is_some() {
+        return Err(anyhow::anyhow!(
+            "--input-format and --output-format must be used together"
+        ));
+    }
+
     // Add a startup log line so we know where logs are written
     info!("Log file: {}", log_path.display());
 
     // Handle --setup or auto-detect first run.
-    // Skip auto-setup in headless/prompt mode — it blocks automated callers
-    // like Raftdaemon. Explicit --setup still works in any mode.
-    let is_headless = args.prompt.is_some() || args.headless;
+    // Skip auto-setup in headless/prompt mode — it blocks automated callers.
+    // Explicit --setup still works in any mode.
+    let is_headless = args.prompt.is_some() || args.headless || args.input_format.is_some();
     let needs_setup = args.setup || (!is_headless && is_first_run());
     if needs_setup {
         if !args.setup {
@@ -799,6 +832,8 @@ async fn main() -> Result<()> {
     info!("Model: {}", config.model);
     info!("Working directory: {}", working_dir.display());
 
+    let tool_names: Vec<String> = tools.iter().map(|t| t.name().to_string()).collect();
+
     // Load or create session
     let checkpoint_path = rusty_core::ConversationSession::checkpoint_path(&sessions_dir, &session_id);
     // --resume must load an existing session; --session-id is idempotent —
@@ -845,7 +880,21 @@ async fn main() -> Result<()> {
     agent.set_checkpoint_path(checkpoint_path);
 
     // Run mode
-    if let Some(prompt) = args.prompt {
+    if args.input_format.is_some() {
+        // Host-driven stream-json mode (docs/design/oar-stream-json.md).
+        stream_json::run_stream_json(
+            &mut agent,
+            stream_json::StreamJsonRun {
+                session_id: &session_id,
+                model: &config.model,
+                working_dir: &working_dir,
+                tool_names: &tool_names,
+                sessions_dir: &sessions_dir,
+                approval_timeout: Duration::from_secs(args.approval_timeout),
+            },
+        )
+        .await?;
+    } else if let Some(prompt) = args.prompt {
         // Non-interactive mode
         run_headless(&mut agent, &prompt).await?;
     } else if args.headless {
@@ -1563,6 +1612,7 @@ async fn run_tui(
                                 on_text: Some(&text_cb),
                                 on_thinking: Some(&thinking_cb),
                                 on_tool: Some(&tool_cb),
+                                on_tool_event: None,
                                 on_usage: Some(&usage_cb),
                                 on_thinking_level: Some(&thinking_level_cb),
                                 on_question: question_cb_ref.as_ref(),
