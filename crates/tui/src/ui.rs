@@ -3302,6 +3302,7 @@ fn is_hidden_char(c: char) -> bool {
         // Hangul fillers
         | 0x115F | 0x1160 | 0x3164 | 0xFFA0
     ) || (u & 0xFFFE) == 0xFFFE
+        || crate::unassigned::is_unassigned(c)
 }
 
 /// Make every character of an approval preview visible as what it is: hidden
@@ -3319,14 +3320,44 @@ pub(crate) fn visible_text(text: &str) -> String {
     out
 }
 
-/// Split into pieces of at most `width` characters, keeping every character
+/// Terminal columns one character takes: 2 for wide (CJK, most emoji),
+/// 0 for combining marks, 1 otherwise.
+fn char_cols(c: char) -> usize {
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
+}
+
+/// Columns a string takes in the terminal.
+fn str_cols(s: &str) -> usize {
+    s.chars().map(char_cols).sum()
+}
+
+/// Split `chars` into runs of at most `width` columns, as index ranges. A
+/// wide character is never split across runs; one wider than `width` gets a
+/// run of its own. Always returns at least one (possibly empty) run.
+fn col_runs(chars: &[char], width: usize) -> Vec<(usize, usize)> {
+    let width = width.max(1);
+    let mut runs = Vec::new();
+    let (mut start, mut cols) = (0, 0);
+    for (i, &c) in chars.iter().enumerate() {
+        let w = char_cols(c);
+        if cols + w > width && i > start {
+            runs.push((start, i));
+            start = i;
+            cols = 0;
+        }
+        cols += w;
+    }
+    if start < chars.len() || runs.is_empty() {
+        runs.push((start, chars.len()));
+    }
+    runs
+}
+
+/// Split into pieces of at most `width` columns, keeping every character
 /// (no trimming or word wrapping), so the preview shows text exactly.
 fn chunk_chars(text: &str, width: usize) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
-        return vec![String::new()];
-    }
-    chars.chunks(width.max(1)).map(|c| c.iter().collect()).collect()
+    col_runs(&chars, width).into_iter().map(|(a, b)| chars[a..b].iter().collect()).collect()
 }
 
 /// The permission prompt's lines: a header, the full preview (never cut:
@@ -3469,7 +3500,7 @@ pub(crate) fn permission_panel(
     for (i, (_, label)) in prompt.options.iter().enumerate() {
         let text = format!("{}{}  {}", if i == prompt.selected { " › " } else { "   " }, i + 1, label);
         if i == prompt.selected {
-            let pad = (width as usize).saturating_sub(text.chars().count());
+            let pad = (width as usize).saturating_sub(str_cols(&text));
             foot.push(Line::from(Span::styled(format!("{text}{}", " ".repeat(pad)), selected)));
         } else {
             foot.push(Line::from(Span::raw(text)));
@@ -3517,13 +3548,10 @@ fn feedback_field(foot: &mut Vec<Line<'static>>, text: &str, cursor: usize, widt
     let cursor_char = text[..cursor.min(text.len())].chars().count();
     let chars: Vec<char> =
         text.chars().map(|c| if is_hidden_char(c) { '·' } else { c }).collect();
-    let mut start = 0;
-    let mut first = true;
-    loop {
-        let end = (start + inner).min(chars.len());
+    for (k, (start, end)) in col_runs(&chars, inner).into_iter().enumerate() {
         let mut spans = vec![
             Span::raw(INDENT),
-            if first { Span::styled("› ", accent) } else { Span::raw("  ") },
+            if k == 0 { Span::styled("› ", accent) } else { Span::raw("  ") },
         ];
         let line: String = chars[start..end].iter().collect();
         if (start..end).contains(&cursor_char) {
@@ -3541,11 +3569,6 @@ fn feedback_field(foot: &mut Vec<Line<'static>>, text: &str, cursor: usize, widt
             }
         }
         foot.push(Line::from(spans));
-        if end >= chars.len() {
-            break;
-        }
-        start = end;
-        first = false;
     }
 }
 
@@ -3686,7 +3709,7 @@ fn draw_slash_menu(ac: &AutocompleteState, area: Rect, buf: &mut Buffer) {
     let selected = ac.selected.min(ac.matches.len().saturating_sub(1));
     // Keep the highlighted command in view.
     let first = (selected + 1).saturating_sub(rows.max(1));
-    let name_w = ac.matches.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0) + 4;
+    let name_w = ac.matches.iter().map(|(n, _)| str_cols(n)).max().unwrap_or(0) + 4;
     let width = area.width as usize;
     let sel_style = Style::default()
         .fg(Color::Rgb(255, 211, 184))
@@ -3703,7 +3726,10 @@ fn draw_slash_menu(ac: &AutocompleteState, area: Rect, buf: &mut Buffer) {
         let mut spans = vec![
             Span::raw("  "),
             Span::styled(marker, name_style),
-            Span::styled(format!("{name:<name_w$}"), if is_sel { sel_style } else { name_style }),
+            Span::styled(
+                format!("{name}{}", " ".repeat(name_w.saturating_sub(str_cols(name)))),
+                if is_sel { sel_style } else { name_style },
+            ),
             Span::styled(desc.clone(), desc_style),
         ];
         spans = fit_spans(spans, width);
@@ -3849,6 +3875,53 @@ mod permission_panel_tests {
         // The bidi override shows as a visible dot, never raw.
         let all = text(&foot);
         assert!(all.contains("b·") && !all.contains('\u{202e}'), "{all}");
+    }
+
+    #[test]
+    fn unassigned_code_points_are_escaped() {
+        assert_eq!(visible_text("a\u{378}b"), "a\\u{378}b");
+        assert_eq!(visible_text("ls\u{D0000}"), "ls\\u{d0000}");
+        // Assigned letters, CJK and emoji are left alone.
+        assert_eq!(visible_text("naïve 日本 😀"), "naïve 日本 😀");
+    }
+
+    #[test]
+    fn wide_characters_wrap_by_columns() {
+        // Each CJK character takes two columns: six columns hold three.
+        assert_eq!(chunk_chars("日本語テキスト", 6), vec!["日本語", "テキス", "ト"]);
+        // A wide character is never split, even at an odd width.
+        assert_eq!(chunk_chars("a日本", 2), vec!["a", "日", "本"]);
+        // Combining marks stay with their letter and take no column.
+        assert_eq!(chunk_chars("e\u{301}e\u{301}", 1), vec!["e\u{301}", "e\u{301}"]);
+        assert_eq!(chunk_chars("日", 1), vec!["日"]);
+    }
+
+    #[test]
+    fn cjk_command_preview_fits_the_panel() {
+        let cmd = format!("echo {}", "中文参数".repeat(30));
+        let p = prompt("bash", serde_json::json!({ "command": cmd }));
+        let panel = permission_panel(&p, 60, None);
+        for l in &panel.body {
+            let t: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert!(str_cols(&t) <= 60, "{} cols: {t}", str_cols(&t));
+        }
+        assert!(text(&panel.body).replace(['\n', ' '], "").contains(&cmd.replace(' ', "")));
+    }
+
+    #[test]
+    fn cjk_feedback_wraps_by_columns() {
+        let mut p = prompt("bash", serde_json::json!({ "command": "cargo fmt" }));
+        let typed = "先不要格式化代码我稍后自己运行".repeat(3);
+        p.feedback = Some(typed.clone());
+        p.feedback_cursor = typed.len();
+        let foot = permission_panel(&p, 40, None).foot;
+        let field: Vec<String> = foot
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .filter(|l| l.starts_with("      "))
+            .collect();
+        assert!(field.len() > 2, "{field:#?}");
+        assert!(field.iter().all(|l| str_cols(l) <= 40), "{field:#?}");
     }
 
     #[test]
