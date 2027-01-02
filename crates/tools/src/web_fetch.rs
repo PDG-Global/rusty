@@ -322,6 +322,11 @@ impl Tool for WebFetchTool {
 
 /// Check if an IP address is in a blocked range (private, loopback,
 /// link-local, metadata, benchmarking, 6to4 relay, multicast).
+///
+/// IPv4 addresses embedded in IPv6 forms (mapped, compatible, NAT64, 6to4)
+/// are decoded and judged by the IPv4 rules. Known residual risk:
+/// operator-chosen network-specific NAT64 prefixes outside the local-use
+/// range cannot be recognised statically.
 fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -364,18 +369,15 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
                 );
                 return is_blocked_ip(std::net::IpAddr::V4(v4));
             }
-            // NAT64 well-known prefix (64:ff9b::/96, RFC 6052) and the
-            // local-use prefix (64:ff9b:1::/48, RFC 8215): the low 32 bits
-            // embed the IPv4 destination the NAT64 gateway translates to.
-            // On a DNS64 network an attacker's A record arrives in exactly
-            // this form, so the embedded address must run the IPv4 rules.
-            let nat64_wk = segments[0] == 0x0064
+            // NAT64 well-known prefix (64:ff9b::/96, RFC 6052): the low 32
+            // bits embed the IPv4 destination the NAT64 gateway translates
+            // to. On a DNS64 network an attacker's A record arrives in
+            // exactly this form, so the embedded address runs the IPv4
+            // rules; a mapping of a public destination still passes.
+            if segments[0] == 0x0064
                 && segments[1] == 0xff9b
-                && segments[2..6] == [0, 0, 0, 0];
-            let nat64_local = segments[0] == 0x0064
-                && segments[1] == 0xff9b
-                && segments[2] == 0x0001;
-            if nat64_wk || nat64_local {
+                && segments[2..6] == [0, 0, 0, 0]
+            {
                 let v4 = std::net::Ipv4Addr::new(
                     (segments[6] >> 8) as u8,
                     (segments[6] & 0xFF) as u8,
@@ -383,6 +385,15 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
                     (segments[7] & 0xFF) as u8,
                 );
                 return is_blocked_ip(std::net::IpAddr::V4(v4));
+            }
+            // Local-use NAT64 prefix (64:ff9b:1::/48, RFC 8215): blocked
+            // outright. It may be deployed with RFC 6052 embeddings shorter
+            // than /96 (/48, /56, /64), where the embedded IPv4 address sits
+            // in bits 48-87 rather than the low 32, so decoding the low bits
+            // would read the wrong bytes and let a private destination
+            // through. Local use is rare enough that blocking costs nothing.
+            if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+                return true;
             }
             // 6to4 (2002::/16, RFC 3056): bits 16-47 embed an IPv4 address
             // a relay would tunnel to.
@@ -559,21 +570,23 @@ mod tests {
 
     #[test]
     fn test_blocked_nat64_embedded_ipv4() {
-        // NAT64 64:ff9b::/96 and local-use 64:ff9b:1::/48: the low 32 bits
-        // are the IPv4 destination the gateway translates to.
+        // NAT64 64:ff9b::/96: the low 32 bits are the IPv4 destination the
+        // gateway translates to. The local-use 64:ff9b:1::/48 is blocked
+        // outright (shorter RFC 6052 embeddings would make low-bit decoding
+        // read the wrong bytes).
         assert!(is_blocked_ip("64:ff9b::7f00:1".parse().unwrap()));      // 127.0.0.1
         assert!(is_blocked_ip("64:ff9b::a00:1".parse().unwrap()));       // 10.0.0.1 hygiene-allow: SSRF regression fixture
         assert!(is_blocked_ip("64:ff9b::a9fe:a9fe".parse().unwrap()));   // 169.254.169.254
-        assert!(is_blocked_ip("64:ff9b:1::7f00:1".parse().unwrap()));    // local-use, 127.0.0.1
-        assert!(is_blocked_ip("64:ff9b:1::a00:1".parse().unwrap()));     // local-use, 10.0.0.1 hygiene-allow: SSRF regression fixture
+        assert!(is_blocked_ip("64:ff9b:1::7f00:1".parse().unwrap()));    // local-use, blocked outright
+        assert!(is_blocked_ip("64:ff9b:1::a00:1".parse().unwrap()));     // local-use, blocked outright
+        assert!(is_blocked_ip("64:ff9b:1::808:808".parse().unwrap()));   // local-use, blocked outright
     }
 
     #[test]
     fn test_allowed_nat64_embedded_public() {
-        // A NAT64 mapping of a public destination is a legitimate fetch on
-        // IPv6-only networks.
+        // A well-known-prefix NAT64 mapping of a public destination is a
+        // legitimate fetch on IPv6-only networks.
         assert!(!is_blocked_ip("64:ff9b::808:808".parse().unwrap()));    // 8.8.8.8
-        assert!(!is_blocked_ip("64:ff9b:1::808:808".parse().unwrap()));
     }
 
     #[test]
