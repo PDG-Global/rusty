@@ -188,7 +188,7 @@ impl LlmProvider for OpenAiProvider {
             stream: true,
             temperature: request.temperature,
             tools: oai_tools,
-            stream_options: None,
+            stream_options: stream_options_for(&self.config.api_base),
             reasoning_budget: request.thinking_budget,
         };
 
@@ -472,6 +472,14 @@ impl OaiStreamState {
     }
 }
 
+/// Ask for token usage on the last streamed chunk where it's known to work:
+/// local servers (vLLM, llama.cpp, Ollama), which otherwise report none.
+fn stream_options_for(api_base: &str) -> Option<StreamOptions> {
+    rusty_core::is_local_base(api_base).then_some(StreamOptions {
+        include_usage: true,
+    })
+}
+
 fn status_to_error(e: reqwest::Error) -> RustyError {
     let status = e.status().map(|s| s.as_u16()).unwrap_or(0);
     status_to_error_from_parts(status, &e.to_string())
@@ -549,6 +557,13 @@ mod tests {
     }
 
     // ── endpoint ─────────────────────────────────────────────────────
+
+    #[test]
+    fn local_servers_are_asked_for_usage() {
+        assert!(stream_options_for("http://localhost:8000/v1").is_some());
+        assert!(stream_options_for("http://127.0.0.1:11434/v1").is_some());
+        assert!(stream_options_for("https://api.example.com/v1").is_none());
+    }
 
     #[test]
     fn endpoint_appends_chat_completions() {

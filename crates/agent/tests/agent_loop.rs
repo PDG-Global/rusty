@@ -1139,3 +1139,19 @@ async fn pp5_patch_headers_are_read_the_way_the_tool_reads_them() {
         vec![".git/hooks/pre-commit".to_string()]
     );
 }
+
+#[tokio::test]
+async fn output_tokens_add_up_across_calls_when_the_provider_reports_none() {
+    // Two calls, neither reporting usage: 400 characters of thinking and a
+    // 40-character tool call, then an 80-character answer.
+    let thinking = "t".repeat(400);
+    let mut first = vec![StreamEvent::ThinkingDelta(thinking)];
+    first.extend(call("echo", &format!("{{\"x\":\"{}\"}}", "a".repeat(32))));
+    let (p, _) = FakeProvider::new(vec![first, end(&"b".repeat(80))]);
+    let (tool, _) = FakeTool::new("echo", PermissionLevel::ReadOnly);
+    let mut agent = make_agent(p, vec![tool]);
+    run(&mut agent).await.unwrap();
+    // (400 + 40) / 4 + 80 / 4 = 130: the estimate adds up, and counts
+    // thinking and tool-call text, not just the last call's reply.
+    assert_eq!(agent.total_usage().output_tokens, 130);
+}

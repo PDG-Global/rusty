@@ -1430,6 +1430,9 @@ pub struct AppState {
     /// the closing line.
     pub turn_started: Option<Instant>,
     pub turn_tokens_at_start: u32,
+    /// Characters streamed this turn (reply and thinking), for an estimate
+    /// when the server reports no token usage.
+    pub turn_streamed_chars: usize,
     /// When thinking started and when its last text arrived, for
     /// "Thought for Ns".
     pub thinking_started: Option<Instant>,
@@ -1744,6 +1747,7 @@ impl Default for AppState {
             git_branch: None,
             turn_started: None,
             turn_tokens_at_start: 0,
+            turn_streamed_chars: 0,
             thinking_started: None,
             thinking_last: None,
             thinking_secs: 0,
@@ -2968,10 +2972,12 @@ impl AppState {
             self.thinking_text.clear();
         }
         self.streaming_text.push_str(text);
+        self.turn_streamed_chars += text.chars().count();
         self.needs_redraw = true;
     }
 
     pub fn push_thinking_text(&mut self, text: &str) {
+        self.turn_streamed_chars += text.chars().count();
         // Clear the placeholder "..." when real thinking starts
         if !self.is_thinking && self.streaming_text == "..." {
             self.streaming_text.clear();
@@ -2993,6 +2999,7 @@ impl AppState {
         if self.is_streaming && self.turn_started.is_none() {
             self.turn_started = Some(Instant::now());
             self.turn_tokens_at_start = self.status.output_tokens;
+            self.turn_streamed_chars = 0;
         } else if !self.is_streaming && self.turn_started.is_some() {
             self.turn_started = None;
         }
@@ -3001,6 +3008,11 @@ impl AppState {
     /// Output tokens produced so far in the current turn.
     pub fn turn_tokens(&self) -> u32 {
         self.status.output_tokens.saturating_sub(self.turn_tokens_at_start)
+    }
+
+    /// Tokens this turn in words. Empty before anything streams.
+    pub fn turn_tokens_label(&self) -> String {
+        tokens_label(self.turn_tokens(), self.turn_streamed_chars)
     }
 
     /// Re-read the git branch (it can change while Rusty works).
@@ -3016,7 +3028,11 @@ impl AppState {
             let tool_blocks = std::mem::take(&mut self.streaming_tool_blocks);
             let finished_text = self.streaming_text.clone();
             let footer = self.turn_started.map(|start| {
-                turn_footer(start.elapsed().as_secs(), tool_blocks.len(), self.turn_tokens())
+                turn_footer(
+                    start.elapsed().as_secs(),
+                    tool_blocks.len(),
+                    &self.turn_tokens_label(),
+                )
             });
             self.messages.push(ChatMessage {
                 role: MessageRole::Assistant,
@@ -3458,15 +3474,27 @@ impl AppState {
 }
 
 /// The closing line under a finished answer.
-pub fn turn_footer(secs: u64, tools: usize, tokens: u32) -> String {
+/// "950 tokens": the count reported so far, or what the streamed text
+/// suggests (about four characters a token) when that's more. Usage often
+/// arrives only at the end of a call, so during a long reply the streamed
+/// text keeps the count moving. Empty for none.
+pub fn tokens_label(reported: u32, streamed_chars: usize) -> String {
+    let estimate = u32::try_from(streamed_chars.div_ceil(4)).unwrap_or(u32::MAX);
+    match reported.max(estimate) {
+        0 => String::new(),
+        n => format!("{} tokens", compact_count(n)),
+    }
+}
+
+pub fn turn_footer(secs: u64, tools: usize, tokens: &str) -> String {
     let mut parts = vec![format!("Done in {}", duration_label(secs))];
     match tools {
         0 => {}
         1 => parts.push("1 tool".to_string()),
         n => parts.push(format!("{n} tools")),
     }
-    if tokens > 0 {
-        parts.push(format!("{} tokens", compact_count(tokens)));
+    if !tokens.is_empty() {
+        parts.push(tokens.to_string());
     }
     parts.join(" · ")
 }
