@@ -3310,8 +3310,14 @@ fn is_hidden_char(c: char) -> bool {
 /// being interpreted or hidden by the terminal.
 pub(crate) fn visible_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    // Combining marks in a row on one letter. Past `MAX_STACKED_MARKS` they
+    // are escaped too: stacked marks ("Zalgo" text) can draw over the lines
+    // above and below and hide part of a command.
+    let mut stacked = 0;
     for c in text.chars() {
-        if is_hidden_char(c) {
+        let mark = char_cols(c) == 0 && !c.is_control();
+        stacked = if mark { stacked + 1 } else { 0 };
+        if is_hidden_char(c) || stacked > MAX_STACKED_MARKS {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
             out.push(c);
@@ -3319,6 +3325,9 @@ pub(crate) fn visible_text(text: &str) -> String {
     }
     out
 }
+
+/// Combining marks shown as themselves on one letter; more are escaped.
+const MAX_STACKED_MARKS: usize = 2;
 
 /// Terminal columns one character takes: 2 for wide (CJK, most emoji),
 /// 0 for combining marks, 1 otherwise.
@@ -3875,6 +3884,20 @@ mod permission_panel_tests {
         // The bidi override shows as a visible dot, never raw.
         let all = text(&foot);
         assert!(all.contains("b·") && !all.contains('\u{202e}'), "{all}");
+    }
+
+    #[test]
+    fn stacked_combining_marks_are_escaped_past_two() {
+        // Real accents stay as they are.
+        assert_eq!(visible_text("café e\u{301}\u{323} ok"), "café e\u{301}\u{323} ok");
+        // A third mark and beyond is escaped.
+        let zalgo = format!("rm{}", "\u{336}".repeat(5));
+        assert_eq!(
+            visible_text(&zalgo),
+            "rm\u{336}\u{336}\\u{336}\\u{336}\\u{336}"
+        );
+        // The count starts again at the next letter.
+        assert_eq!(visible_text("a\u{301}\u{301}b\u{301}\u{301}"), "a\u{301}\u{301}b\u{301}\u{301}");
     }
 
     #[test]
