@@ -7,6 +7,7 @@ pub mod context;
 pub mod cost;
 pub mod credentials;
 pub mod error;
+pub mod escape;
 pub mod history;
 pub mod memory;
 pub mod permissions;
@@ -15,6 +16,7 @@ pub mod update;
 pub mod task;
 pub mod setup_wizard;
 pub mod types;
+mod unassigned;
 
 pub use cancel::*;
 pub use config::*;

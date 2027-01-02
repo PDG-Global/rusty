@@ -69,6 +69,39 @@ pub enum PermissionDecision {
     Deny(String),
 }
 
+/// Longest "what to do instead" instruction accepted with a denial, from the
+/// terminal prompt or a host.
+pub const FEEDBACK_MAX_CHARS: usize = 2000;
+
+/// Starts the denial reason when the user says no and says what to do instead.
+const FEEDBACK_DENIAL_PREFIX: &str = "the user said no and told you what to do instead: ";
+
+/// The denial sent to the model when the user says no and gives what to do
+/// instead. Control characters and line breaks become spaces and the text is
+/// capped at `FEEDBACK_MAX_CHARS`; an empty instruction is a plain no.
+pub fn feedback_denial(text: &str) -> PermissionDecision {
+    let clean: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(FEEDBACK_MAX_CHARS)
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        PermissionDecision::Deny("User denied".into())
+    } else {
+        PermissionDecision::Deny(format!("{FEEDBACK_DENIAL_PREFIX}{clean}"))
+    }
+}
+
+/// The tool result the model gets for a denial with this reason.
+pub fn denial_tool_result(reason: &str) -> String {
+    if reason.is_empty() {
+        "Permission denied".to_string()
+    } else {
+        format!("Permission denied: {reason}")
+    }
+}
+
 /// Files and directories that should never be auto-approved for writes,
 /// even in AcceptEdits or Bypass mode. These always require explicit user confirmation.
 pub const PROTECTED_PATH_PATTERNS: &[&str] = &[
@@ -1139,5 +1172,26 @@ mod tests {
         // deterministic but kept out of the saved keyspace by the
         // escape rule (conservative direction).
         assert_eq!(make_allow_key("bash", &bash_args("echo 'it'\\''s'")), None);
+    }
+
+    #[test]
+    fn feedback_denial_cleans_caps_and_falls_back_to_plain_no() {
+        assert_eq!(feedback_denial("  "), PermissionDecision::Deny("User denied".into()));
+        assert_eq!(
+            feedback_denial("run\nthe\x1b[2J tests "),
+            PermissionDecision::Deny(
+                "the user said no and told you what to do instead: run the [2J tests".into()
+            )
+        );
+        let PermissionDecision::Deny(long) = feedback_denial(&"x".repeat(FEEDBACK_MAX_CHARS + 10)) else {
+            panic!()
+        };
+        assert_eq!(long.matches('x').count(), FEEDBACK_MAX_CHARS);
+    }
+
+    #[test]
+    fn denial_tool_result_matches_the_loop_wording() {
+        assert_eq!(denial_tool_result(""), "Permission denied");
+        assert_eq!(denial_tool_result("User denied"), "Permission denied: User denied");
     }
 }

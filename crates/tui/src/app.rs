@@ -497,22 +497,9 @@ pub struct PermissionPromptState {
 }
 
 /// Longest instruction the "tell Rusty what to do instead" field accepts.
-pub const PROMPT_FEEDBACK_MAX_CHARS: usize = 2000;
+pub const PROMPT_FEEDBACK_MAX_CHARS: usize = rusty_core::permissions::FEEDBACK_MAX_CHARS;
 
-/// Starts the denial reason when the user says no and types what to do instead.
-const FEEDBACK_DENIAL_PREFIX: &str = "the user said no and told you what to do instead: ";
-
-/// The denial reason sent to the model when the user says no and types what
-/// to do instead. An empty instruction is a plain no.
-pub fn feedback_denial(text: &str) -> PermissionDecision {
-    let text = text.trim();
-    if text.is_empty() {
-        PermissionDecision::Deny("User denied".into())
-    } else {
-        PermissionDecision::Deny(format!("{FEEDBACK_DENIAL_PREFIX}{text}"))
-    }
-}
-
+pub use rusty_core::permissions::feedback_denial;
 
 /// A tool the user turned down at the permission prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -529,10 +516,8 @@ pub struct DeniedPrompt {
 impl DeniedPrompt {
     fn new(request: &PermissionRequest, decision: &PermissionDecision, instead: &str) -> Self {
         let output = match decision {
-            PermissionDecision::Deny(reason) if !reason.is_empty() => {
-                format!("Permission denied: {reason}")
-            }
-            _ => "Permission denied".to_string(),
+            PermissionDecision::Deny(reason) => rusty_core::permissions::denial_tool_result(reason),
+            _ => rusty_core::permissions::denial_tool_result(""),
         };
         Self {
             tool_name: request.tool_name.clone(),

@@ -5,7 +5,6 @@ pub mod app;
  pub mod model_registry;
 pub mod sidebar;
 pub mod ui;
-mod unassigned;
 
 use app::{AgentEvent, AppState, MessageRole};
 use crossterm::{
