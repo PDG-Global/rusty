@@ -554,9 +554,13 @@ fn start_screen_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
 /// the trailing separator), keyed by `fingerprint` in
 /// `AppState::chat_render_cache`. Finished messages are immutable once
 /// pushed, so a fingerprint hit means the cached lines are exactly what a
-/// fresh render would produce.
+/// fresh render would produce. The cheap structural fields are checked
+/// alongside the hash so a 64-bit hash collision can never serve stale
+/// lines for a message with different content or tool blocks.
 pub struct CachedMessageLines {
     pub fingerprint: u64,
+    pub content_len: usize,
+    pub tool_block_count: usize,
     pub lines: Vec<Line<'static>>,
 }
 
@@ -722,10 +726,18 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
     // The streaming tail below is rendered fresh every frame.
     let messages = &app.messages;
     let cache = &mut app.chat_render_cache;
+    // Drop entries for messages that no longer exist (/clear, compaction,
+    // resume) so stale layouts do not pile up.
+    if cache.len() > messages.len() {
+        cache.truncate(messages.len());
+    }
     for (idx, msg) in messages.iter().enumerate() {
         let fingerprint = chat_message_fingerprint(msg, width);
         if let Some(entry) = cache.get(idx).and_then(|entry| entry.as_ref()) {
-            if entry.fingerprint == fingerprint {
+            if entry.fingerprint == fingerprint
+                && entry.content_len == msg.content.len()
+                && entry.tool_block_count == msg.tool_blocks.len()
+            {
                 lines.extend(entry.lines.iter().cloned());
                 continue;
             }
@@ -756,6 +768,8 @@ fn draw_chat(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         }
         cache[idx] = Some(CachedMessageLines {
             fingerprint,
+            content_len: msg.content.len(),
+            tool_block_count: msg.tool_blocks.len(),
             lines: msg_lines.clone(),
         });
         lines.extend(msg_lines);
