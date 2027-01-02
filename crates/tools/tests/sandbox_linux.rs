@@ -8,7 +8,9 @@
 //! command checker. The suite fails on kernels without Landlock ABI >= 3 by
 //! design: fail-closed is the behaviour under test. Assertions here are
 //! kernel-independent properties only (kernel ptrace policy decides some
-//! /proc reads and is deliberately not asserted).
+//! /proc reads and is deliberately not asserted). Negative probes assert
+//! the sandbox's own error and pre-check their tool, so a missing binary
+//! cannot make them pass vacuously.
 #![cfg(target_os = "linux")]
 
 use std::ffi::OsString;
@@ -81,12 +83,30 @@ fn out_text(out: &std::process::Output) -> String {
 /// Run a probe that must fail for the sandbox's own reason (EPERM from
 /// seccomp / EACCES from Landlock), not because a binary is missing.
 fn assert_denied_by_sandbox(out: &std::process::Output, label: &str) {
+    assert_probe_ran(out, label);
     let text = out_text(out);
     assert!(!out.status.success(), "{label}: expected failure: {text}");
     assert!(
         text.to_lowercase().contains("not permitted") || text.to_lowercase().contains("denied"),
         "{label}: expected a permission failure, got: {text}"
     );
+}
+
+fn assert_probe_ran(out: &std::process::Output, label: &str) {
+    assert!(
+        out.status.code() != Some(97) && !out_text(out).contains("MISSING_PYTHON3"),
+        "{label}: python3 missing; the probe did not run"
+    );
+}
+
+/// A bash script running the given python code. The code arrives through a
+/// quoted heredoc, so quotes and shell metacharacters in it never fight
+/// the shell. Missing python exits 97 with a distinct marker.
+fn python_probe(code: &str) -> String {
+    format!(
+        "command -v python3 >/dev/null || {{ echo MISSING_PYTHON3; exit 97; }}\n\
+         python3 - <<'PYEOF'\n{code}\nPYEOF"
+    )
 }
 
 // ── file-system containment ───────────────────────────────────────────
@@ -140,7 +160,7 @@ fn dev_list_only_no_recursive_reads() {
     // /dev/shm (shared-memory IPC surface) must be unreachable.
     let shm = "/dev/shm/rusty-sandbox-probe";
     std::fs::write(shm, "x").unwrap();
-    let out = f.run(f.plan(NetworkPolicy::Denied), &format!("cat {shm}"));
+    let out = f.run(f.plan(NetworkPolicy::Denied), format!("cat {shm}"));
     std::fs::remove_file(shm).ok();
     assert_denied_by_sandbox(&out, "/dev/shm read");
 }
@@ -248,7 +268,7 @@ fn unix_sockets_always_denied() {
     for policy in [NetworkPolicy::Denied, NetworkPolicy::Allowed] {
         let out = f.run(
             f.plan(policy),
-            PROBE_PYTHON.replace("__PROBE__", "import socket; socket.socket(socket.AF_UNIX)"),
+            python_probe("import socket; socket.socket(socket.AF_UNIX)"),
         );
         assert_denied_by_sandbox(&out, &format!("AF_UNIX under {policy:?}"));
     }
@@ -259,13 +279,13 @@ fn inet_sockets_follow_network_policy() {
     let f = fixtures();
     let denied = f.run(
         f.plan(NetworkPolicy::Denied),
-        PROBE_PYTHON.replace("__PROBE__", "import socket; socket.socket(socket.AF_INET)"),
+        python_probe("import socket; socket.socket(socket.AF_INET)"),
     );
     assert_denied_by_sandbox(&denied, "AF_INET with network denied");
 
     let allowed = f.run(
         f.plan(NetworkPolicy::Allowed),
-        PROBE_PYTHON.replace("__PROBE__", "import socket; socket.socket(socket.AF_INET)"),
+        python_probe("import socket; socket.socket(socket.AF_INET)"),
     );
     assert!(allowed.status.success(), "{}", out_text(&allowed));
 
@@ -273,10 +293,7 @@ fn inet_sockets_follow_network_policy() {
     // everything else (NETLINK, VSOCK, PACKET, ...) is still denied.
     let netlink = f.run(
         f.plan(NetworkPolicy::Allowed),
-        PROBE_PYTHON.replace(
-            "PROBE",
-            "import socket; socket.socket(socket.AF_NETLINK, socket.SOCK_RAW)",
-        ),
+        python_probe("import socket; socket.socket(socket.AF_NETLINK, socket.SOCK_RAW)"),
     );
     assert_denied_by_sandbox(&netlink, "AF_NETLINK with network allowed");
 }
@@ -286,26 +303,14 @@ fn outbound_fetch_fails_when_network_denied() {
     let f = fixtures();
     let out = f.run(
         f.plan(NetworkPolicy::Denied),
-        PROBE_PYTHON.replace(
-            "PROBE",
-            "import urllib.request; urllib.request.urlopen('https://example.com', timeout=5)",
+        python_probe(
+            "import urllib.request\nurllib.request.urlopen('https://example.com', timeout=5)",
         ),
     );
     assert_denied_by_sandbox(&out, "outbound fetch");
 }
 
 // ── seccomp: arch, x32 and io_uring ───────────────────────────────────
-
-/// Run a python probe, failing loudly if python itself is missing so a
-/// deleted binary cannot make a negative test pass vacuously.
-const PROBE_PYTHON: &str = "command -v python3 >/dev/null || { echo PROBE_BINARY_MISSING; exit 97; }; python3 -c '__PROBE__'";
-
-fn assert_probe_ran(out: &std::process::Output, label: &str) {
-    assert!(
-        out.status.code() != Some(97) && !out_text(out).contains("PROBE_BINARY_MISSING"),
-        "{label}: python3 missing; the probe did not run"
-    );
-}
 
 #[test]
 fn io_uring_socket_creation_denied() {
@@ -314,11 +319,12 @@ fn io_uring_socket_creation_denied() {
     // EPERM regardless of kernel support for io_uring.
     let out = f.run(
         f.plan(NetworkPolicy::Denied),
-        PROBE_PYTHON.replace(
-            "PROBE",
-            "import ctypes; l=ctypes.CDLL(None, use_errno=True); \
-             r=l.syscall(425, ctypes.create_string_buffer(256), 0); \
-             e=ctypes.get_errno(); print('rc', r, 'errno', e); \
+        python_probe(
+            "import ctypes\n\
+             l = ctypes.CDLL(None, use_errno=True)\n\
+             r = l.syscall(425, ctypes.create_string_buffer(256), 0)\n\
+             e = ctypes.get_errno()\n\
+             print('rc', r, 'errno', e)\n\
              assert r == -1 and e == 1, (r, e)",
         ),
     );
@@ -330,11 +336,10 @@ fn io_uring_socket_creation_denied() {
 fn foreign_abi_syscalls_kill_the_process() {
     let f = fixtures();
     // i386 `int 0x80` numbering in a 64-bit process must hit the foreign-arch
-    // kill (nr 359 = i386 socket). The sandboxed process dies by SIGSYS
-    // (exit code 128+31 or negative); without the arch check it would just
-    // print a return code.
-    let shellcode = [
-        0xb8u8, 0x67, 0x01, 0x00, 0x00, // mov eax, 359 (i386 socket)
+    // kill (nr 359 = i386 socket). The sandboxed process dies by SIGSYS;
+    // without the arch check it would print a return code.
+    let shellcode: Vec<u8> = vec![
+        0xb8, 0x67, 0x01, 0x00, 0x00, // mov eax, 359 (i386 socket)
         0xbb, 0x01, 0x00, 0x00, 0x00, // mov ebx, 1
         0xcd, 0x80, // int 0x80
         0xc3, // ret
@@ -342,14 +347,14 @@ fn foreign_abi_syscalls_kill_the_process() {
     let hex: String = shellcode.iter().map(|b| format!("\\x{b:02x}")).collect();
     let out = f.run(
         f.plan(NetworkPolicy::Denied),
-        PROBE_PYTHON.replace(
-            "PROBE",
-            &format!(
-                "import mmap,ctypes; m=mmap.mmap(-1,4096,prot=7); \
-                 m.write(b\"{hex}\"); f=ctypes.CFUNCTYPE(None)(ctypes.addressof(ctypes.c_char.from_buffer(m))); \
-                 f(); print('SURVIVED')"
-            ),
-        ),
+        python_probe(&format!(
+            "import mmap, ctypes\n\
+             m = mmap.mmap(-1, 4096, prot=7)\n\
+             m.write(b\"{hex}\")\n\
+             f = ctypes.CFUNCTYPE(None)(ctypes.addressof(ctypes.c_char.from_buffer(m)))\n\
+             f()\n\
+             print('SURVIVED')",
+        )),
     );
     assert_probe_ran(&out, "int 0x80 probe");
     let text = out_text(&out);
@@ -367,8 +372,8 @@ fn foreign_abi_syscalls_kill_the_process() {
 fn x32_numbering_denied() {
     let f = fixtures();
     // x32 encodes nr | 0x40000000; that must hit the deny path.
-    let shellcode = [
-        0xb8u8, 0x29, 0x00, 0x00, 0x40, // mov eax, 0x40000029 (x32 socket)
+    let shellcode: Vec<u8> = vec![
+        0xb8, 0x29, 0x00, 0x00, 0x40, // mov eax, 0x40000029 (x32 socket)
         0x48, 0x31, 0xff, // xor rdi, rdi (AF_UNSPEC)
         0x0f, 0x05, // syscall
         0xc3, // ret
@@ -376,14 +381,15 @@ fn x32_numbering_denied() {
     let hex: String = shellcode.iter().map(|b| format!("\\x{b:02x}")).collect();
     let out = f.run(
         f.plan(NetworkPolicy::Denied),
-        PROBE_PYTHON.replace(
-            "PROBE",
-            &format!(
-                "import mmap,ctypes; m=mmap.mmap(-1,4096,prot=7); \
-                 m.write(b\"{hex}\"); f=ctypes.CFUNCTYPE(ctypes.c_long)(ctypes.addressof(ctypes.c_char.from_buffer(m))); \
-                 r=f(); print('rc', r); import ctypes as c; assert r == -1, r"
-            ),
-        ),
+        python_probe(&format!(
+            "import mmap, ctypes\n\
+             m = mmap.mmap(-1, 4096, prot=7)\n\
+             m.write(b\"{hex}\")\n\
+             f = ctypes.CFUNCTYPE(ctypes.c_long)(ctypes.addressof(ctypes.c_char.from_buffer(m)))\n\
+             r = f()\n\
+             print('rc', r)\n\
+             assert r == -1, r",
+        )),
     );
     assert_probe_ran(&out, "x32 probe");
     assert!(out.status.success(), "{}", out_text(&out));
@@ -406,9 +412,9 @@ fn proc_visibility_bounds_other_process_reads() {
     let script = format!("cat /proc/{pid}/environ");
 
     // In BOTH visibility modes the other process's environ is unreachable:
-    // Landlock scopes ptrace-style access to the sandbox domain before the
-    // /proc file rules are consulted (and kernel ptrace policy may deny it
-    // too). This is the property that keeps harness credentials private.
+    // Landlock scopes ptrace-class access to the sandbox domain before the
+    // /proc file rules are consulted. This is the property that keeps
+    // harness credentials private.
     for visibility in [ProcVisibility::WholeTree, ProcVisibility::SelfAndFiles] {
         let mut plan = f.plan(NetworkPolicy::Denied);
         plan.proc_visibility = visibility;
@@ -468,25 +474,44 @@ fn home_roots_are_rejected() {
 #[test]
 fn swapped_root_symlinks_fail_closed() {
     let f = fixtures();
-    // A required root replaced by a symlink must not follow into the
-    // target: O_NOFOLLOW refuses it and the spawn fails closed.
+    // A required root replaced by a symlink to $HOME must be refused on its
+    // canonical path: the grant must not follow the swap.
     let link = f.parent.path().join("swapped");
     std::os::unix::fs::symlink(&f.outside, &link).unwrap();
     let mut plan = f.plan(NetworkPolicy::Denied);
     plan.write_roots[1] = link.clone(); // replace the tmpdir root
     let mut cmd = Command::new("bash");
-    cmd.arg("-c").arg("echo pwned");
+    cmd.arg("-c").arg("echo pwned").current_dir(&f.work);
     let result = prepare_spawn(&mut cmd, plan);
-    match result {
-        // Whether the failure surfaces at prepare or at spawn, the command
-        // must not run and must not write into the link target.
-        Err(_) => {}
-        Ok(_) => {
-            let out = cmd.output().expect("spawn");
-            assert!(!out.status.success(), "{}", out_text(&out));
-        }
-    }
-    assert!(!f.outside.join("pwned").exists());
+    assert!(
+        result.is_err(),
+        "a root swapped for a symlink to $HOME must be refused"
+    );
+}
+
+#[test]
+fn swapped_root_to_sensitive_dir_rejected() {
+    let f = fixtures();
+    // The same swap aimed at a credential directory must be refused too.
+    let ssh = f.outside.join(".ssh");
+    std::fs::create_dir(&ssh).unwrap();
+    let link = f.parent.path().join("swapped2");
+    std::os::unix::fs::symlink(&ssh, &link).unwrap();
+    let mut plan = f.plan(NetworkPolicy::Denied);
+    plan.write_roots[1] = link;
+    let mut cmd = Command::new("bash");
+    assert!(prepare_spawn(&mut cmd, plan).is_err());
+}
+
+#[test]
+fn nested_write_roots_rejected() {
+    let f = fixtures();
+    // An env-derived write root inside the workspace is a symlink-swap
+    // channel and is refused.
+    let mut plan = f.plan(NetworkPolicy::Denied);
+    plan.write_roots.push(f.work.join("target"));
+    let mut cmd = Command::new("bash");
+    assert!(prepare_spawn(&mut cmd, plan).is_err());
 }
 
 #[test]

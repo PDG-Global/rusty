@@ -256,18 +256,47 @@ pub fn enforcement_available() -> bool {
     cfg!(target_os = "linux")
 }
 
-/// Validate the plan's root overlap with `$HOME` and the working directory
-/// choice. A root that *is* `$HOME` or one of its ancestors would grant the
-/// home directory wholesale and defeats the allowlist, so that is refused
-/// outright. Runs in the parent, before any child exists.
-fn validate_plan(plan: &SandboxPlan) -> Result<(), String> {
+/// Directories a sandboxed command must never be placed in or granted,
+/// even through a symlink: they hold credentials and agent state.
+fn sensitive_home_dirs(home: &Path) -> [PathBuf; 3] {
+    [home.join(".ssh"), home.join(".config"), home.join(".rusty")]
+}
+
+/// Canonicalise every root and `$HOME`, then validate overlaps. Runs in the
+/// parent, before any child exists.
+///
+/// Canonicalisation happens first on purpose: a root like
+/// `$CARGO_TARGET_DIR=<cwd>/target` can be swapped by an earlier command
+/// for a symlink (`rm -rf target && ln -s $HOME target`), and validating
+/// the lexical path would not see where the grant actually lands. The
+/// canonical path is what gets validated and what the child later opens.
+fn resolve_and_validate(mut plan: SandboxPlan) -> Result<SandboxPlan, String> {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+
+    plan.working_dir = canon(&plan.working_dir);
     let home = plan
         .child_env
         .iter()
         .find(|(k, _)| k == OsStr::new("HOME"))
-        .map(|(_, v)| PathBuf::from(v));
-    let wd = &plan.working_dir;
+        .map(|(_, v)| canon(&PathBuf::from(v)))
+        .or_else(|| dirs::home_dir().map(|h| canon(&h)));
 
+    for roots in [
+        &mut plan.write_roots,
+        &mut plan.read_roots,
+        &mut plan.list_only_roots,
+    ] {
+        for r in roots.iter_mut() {
+            *r = canon(r);
+        }
+    }
+    for files in [&mut plan.read_files, &mut plan.read_write_files] {
+        for f in files.iter_mut() {
+            *f = canon(f);
+        }
+    }
+
+    let wd = &plan.working_dir;
     if wd == Path::new("/") {
         return Err("refusing to run with / as the working directory".into());
     }
@@ -285,6 +314,18 @@ fn validate_plan(plan: &SandboxPlan) -> Result<(), String> {
                 wd.display()
             ));
         }
+        // Never place a command in credential/state directories.
+        for d in sensitive_home_dirs(h) {
+            if *wd == d || wd.starts_with(&d) {
+                return Err(format!(
+                    "refusing to run inside {}: use a project directory",
+                    d.display()
+                ));
+            }
+        }
+        // A root that is $HOME or one of its ancestors grants the home
+        // directory wholesale; a root inside the sensitive trio grants
+        // credentials. Both are refused.
         let roots = plan
             .write_roots
             .iter()
@@ -303,9 +344,44 @@ fn validate_plan(plan: &SandboxPlan) -> Result<(), String> {
                     r.display()
                 ));
             }
+            for d in sensitive_home_dirs(h) {
+                if r == &d || r.starts_with(&d) {
+                    return Err(format!(
+                        "refusing sandbox root {}: it lands inside {}",
+                        r.display(),
+                        d.display()
+                    ));
+                }
+            }
         }
     }
-    Ok(())
+
+    // An env-derived write root nested in another write root is refused:
+    // its parent is writable, so an earlier command can swap it for a
+    // symlink and redirect the grant. Dedupe exact duplicates instead.
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let working = plan.working_dir.clone();
+    for r in plan.write_roots.clone() {
+        if seen.contains(&r) {
+            continue;
+        }
+        if r != working && r.starts_with(&working) {
+            return Err(format!(
+                "refusing sandbox root {}: it is nested inside the working directory; \
+                 point it outside the workspace or unset it",
+                r.display()
+            ));
+        }
+        if seen.iter().any(|s| r.starts_with(s)) {
+            return Err(format!(
+                "refusing sandbox root {}: it is nested inside another write root",
+                r.display()
+            ));
+        }
+        seen.push(r);
+    }
+    plan.write_roots = seen;
+    Ok(plan)
 }
 
 /// Attach platform enforcement for `plan` to `cmd` (called before spawn) and
@@ -315,7 +391,7 @@ pub fn prepare_spawn(
     cmd: &mut std::process::Command,
     plan: SandboxPlan,
 ) -> Result<SandboxStatus, String> {
-    validate_plan(&plan)?;
+    let plan = resolve_and_validate(plan)?;
     #[cfg(target_os = "linux")]
     {
         linux::attach(cmd, plan)
@@ -330,20 +406,22 @@ pub fn prepare_spawn(
 #[cfg(not(unix))]
 pub fn prepare_spawn(
     _cmd: &mut std::process::Command,
-    _plan: SandboxPlan,
+    plan: SandboxPlan,
 ) -> Result<SandboxStatus, String> {
-    validate_plan(&_plan)?;
+    let _plan = resolve_and_validate(plan)?;
     Ok(SandboxStatus::PendingPlatform)
 }
 
-/// A `git` invocation for harness use: hardened against a poisoned
-/// repository configuration (a sandboxed command can write `.git/config`,
-/// where `core.fsmonitor` or a filter driver would otherwise execute outside
-/// the sandbox) and run with a clean environment. For simple read-only
-/// queries only; identity-sensitive commands get `GIT_AUTHOR_*` /
-/// `GIT_COMMITTER_*` passed explicitly instead of reading user config.
-#[cfg(unix)]
-pub fn harness_git(dir: &Path) -> tokio::process::Command {
+/// A `git` invocation for harness use, sandboxed like the bash tool
+/// (network off, environment allowlist, no `$HOME`) and hardened with
+/// config flags as defense in depth (`core.fsmonitor=`,
+/// `core.hooksPath=/dev/null`, `protocol.ext.allow=never`). A poisoned
+/// repository configuration — a filter driver in `.gitattributes`, a
+/// `log.showSignature` + `gpg.program` pair — executes inside the sandbox
+/// where it gains nothing. For simple read-only queries only; the repo
+/// directory is the sandbox workspace, so `.git` updates (index refresh)
+/// stay inside it.
+pub fn harness_git(dir: &Path) -> Result<tokio::process::Command, String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.args([
         "-c",
@@ -354,24 +432,32 @@ pub fn harness_git(dir: &Path) -> tokio::process::Command {
         "protocol.ext.allow=never",
     ]);
     cmd.current_dir(dir).env_clear();
-    for key in ["PATH", "HOME", "LANG", "LC_ALL"] {
+    let mut env: Vec<(OsString, OsString)> = Vec::new();
+    for key in ["PATH", "LANG", "LC_ALL"] {
         if let Some(v) = std::env::var_os(key) {
-            cmd.env(key, v);
+            cmd.env(key, &v);
+            env.push((OsString::from(key), v));
         }
     }
-    cmd
+    // Same enforcement as the bash tool; on platforms without a mechanism
+    // this still gets the clean environment and hardened flags.
+    let plan = build_plan(dir, &env, NetworkPolicy::Denied);
+    prepare_spawn(cmd.as_std_mut(), plan)?;
+    Ok(cmd)
+}
+
+/// Run a sandboxed harness git command and return its output, if the
+/// sandbox could be set up and git ran at all.
+pub async fn harness_git_output(dir: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = harness_git(dir).ok()?;
+    cmd.args(args).output().await.ok()
 }
 
 /// The git identity (user.name / user.email) for a directory, read through
-/// hardened git. Used to pass `GIT_AUTHOR_*`/`GIT_COMMITTER_*` into
+/// sandboxed git. Used to pass `GIT_AUTHOR_*`/`GIT_COMMITTER_*` into
 /// sandboxed children, whose config files are not readable.
-#[cfg(unix)]
 pub async fn git_identity(dir: &Path) -> Option<(String, String)> {
-    let output = harness_git(dir)
-        .args(["config", "--list"])
-        .output()
-        .await
-        .ok()?;
+    let output = harness_git_output(dir, &["config", "--list"]).await?;
     if !output.status.success() {
         return None;
     }
@@ -542,49 +628,166 @@ mod tests {
         assert!(plan.write_roots.contains(&PathBuf::from("/work")));
     }
 
+    /// A fixture layout on real paths: canonicalisation is consistent for
+    /// existing directories (no automounter surprises), so the checks can
+    /// be exercised portably.
+    struct Layout {
+        _tmp: tempfile::TempDir,
+        home: PathBuf,
+        work: PathBuf,
+        env: Vec<(OsString, OsString)>,
+    }
+
+    fn layout() -> Layout {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        let env = env(&[("HOME", home.to_str().unwrap())]);
+        Layout {
+            _tmp: tmp,
+            home,
+            work,
+            env,
+        }
+    }
+
     #[test]
     fn validate_rejects_home_and_ancestor_roots() {
-        let mut plan = build_plan(
-            Path::new("/work"),
-            &env(&[("HOME", "/home/u")]),
-            NetworkPolicy::Denied,
-        );
-        assert!(validate_plan(&plan).is_ok());
+        let l = layout();
+        let plan = build_plan(&l.work, &l.env, NetworkPolicy::Denied);
+        assert!(resolve_and_validate(plan).is_ok());
         // $HOME itself as a root
-        plan.write_roots.push(PathBuf::from("/home/u"));
-        assert!(validate_plan(&plan).is_err());
+        let mut plan = build_plan(&l.work, &l.env, NetworkPolicy::Denied);
+        plan.write_roots.push(l.home.clone());
+        assert!(resolve_and_validate(plan).is_err());
         // an ancestor of $HOME as a root
-        let mut plan = build_plan(
-            Path::new("/work"),
-            &env(&[("HOME", "/home/u")]),
-            NetworkPolicy::Denied,
-        );
-        plan.read_roots.push(PathBuf::from("/home"));
-        assert!(validate_plan(&plan).is_err());
+        let mut plan = build_plan(&l.work, &l.env, NetworkPolicy::Denied);
+        plan.read_roots.push(l.home.parent().unwrap().to_path_buf());
+        assert!(resolve_and_validate(plan).is_err());
         // system roots are exempt even if they contain HOME
-        let mut plan = build_plan(
+        let plan = build_plan(
             Path::new("/work"),
             &env(&[("HOME", "/usr/local/u")]),
             NetworkPolicy::Denied,
         );
-        assert!(validate_plan(&plan).is_ok());
+        assert!(resolve_and_validate(plan).is_ok());
     }
 
     #[test]
     fn validate_rejects_home_working_dir() {
+        let l = layout();
+        let plan = build_plan(&l.home, &l.env, NetworkPolicy::Denied);
+        assert!(resolve_and_validate(plan).is_err());
+        let plan = build_plan(l.home.parent().unwrap(), &l.env, NetworkPolicy::Denied);
+        assert!(resolve_and_validate(plan).is_err());
+        let plan = build_plan(Path::new("/"), &env(&[]), NetworkPolicy::Denied);
+        assert!(resolve_and_validate(plan).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_rejects_symlinked_home() {
+        // A home that is a symlink must not dodge the cwd == $HOME check.
+        let l = layout();
+        let home_link = l.home.parent().unwrap().join("home-link");
+        std::os::unix::fs::symlink(&l.home, &home_link).unwrap();
+        let env = env(&[("HOME", home_link.to_str().unwrap())]);
+        let plan = build_plan(&l.home, &env, NetworkPolicy::Denied);
+        assert!(resolve_and_validate(plan).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_sensitive_dirs() {
+        // cwd inside ~/.ssh / ~/.config / ~/.rusty
+        for d in [
+            "/home/u/.ssh",
+            "/home/u/.config/git",
+            "/home/u/.rusty/sessions",
+        ] {
+            let plan = build_plan(
+                Path::new(d),
+                &env(&[("HOME", "/home/u")]),
+                NetworkPolicy::Denied,
+            );
+            assert!(resolve_and_validate(plan).is_err(), "cwd {d}");
+        }
+        // a root landing inside them
+        for d in [
+            "/home/u/.ssh",
+            "/home/u/.config/git",
+            "/home/u/.rusty/memory",
+        ] {
+            let mut plan = build_plan(
+                Path::new("/work"),
+                &env(&[("HOME", "/home/u")]),
+                NetworkPolicy::Denied,
+            );
+            plan.write_roots.push(PathBuf::from(d));
+            assert!(resolve_and_validate(plan).is_err(), "root {d}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_nested_write_roots() {
+        // an env-derived write root inside the working directory is a
+        // symlink-swap channel and is refused
         let mut plan = build_plan(
-            Path::new("/home/u"),
+            Path::new("/work"),
             &env(&[("HOME", "/home/u")]),
             NetworkPolicy::Denied,
         );
-        assert!(validate_plan(&plan).is_err());
-        plan = build_plan(
-            Path::new("/home"),
-            &env(&[("HOME", "/home/u")]),
+        plan.write_roots.push(PathBuf::from("/work/target"));
+        assert!(resolve_and_validate(plan).is_err());
+        // and one nested inside another write root
+        let mut plan = build_plan(
+            Path::new("/work"),
+            &env(&[("HOME", "/home/u"), ("TMPDIR", "/tmp/t")]),
             NetworkPolicy::Denied,
         );
-        assert!(validate_plan(&plan).is_err());
-        plan = build_plan(Path::new("/"), &env(&[]), NetworkPolicy::Denied);
-        assert!(validate_plan(&plan).is_err());
+        plan.write_roots.push(PathBuf::from("/tmp/t/inner"));
+        assert!(resolve_and_validate(plan).is_err());
+    }
+
+    #[test]
+    fn validate_dedupes_equal_roots() {
+        // TMPDIR == working dir adds nothing and is fine
+        let plan = build_plan(
+            Path::new("/work"),
+            &env(&[("HOME", "/home/u"), ("TMPDIR", "/work")]),
+            NetworkPolicy::Denied,
+        );
+        let resolved = resolve_and_validate(plan).expect("equal roots are fine");
+        assert_eq!(
+            resolved
+                .write_roots
+                .iter()
+                .filter(|r| **r == PathBuf::from("/work"))
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_canonicalises_before_checking() {
+        // A root swapped for a symlink to $HOME must be rejected on its
+        // canonical path, not its lexical one.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        let link = work.join("target");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        let plan = build_plan(
+            &work,
+            &env(&[("HOME", home.to_str().unwrap())]),
+            NetworkPolicy::Denied,
+        );
+        let mut plan = plan;
+        plan.write_roots.push(link);
+        assert!(resolve_and_validate(plan).is_err());
     }
 }

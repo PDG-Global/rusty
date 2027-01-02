@@ -35,10 +35,8 @@ pub async fn build_system_context(working_dir: &Path) -> String {
     ));
 
     // Git status
-    if let Ok(output) = crate::sandbox::harness_git(working_dir)
-        .args(["status", "--short"])
-        .output()
-        .await
+    if let Some(output) =
+        crate::sandbox::harness_git_output(working_dir, &["status", "--short"]).await
     {
         if output.status.success() {
             let status = String::from_utf8_lossy(&output.stdout);
@@ -51,10 +49,8 @@ pub async fn build_system_context(working_dir: &Path) -> String {
     }
 
     // Recent commits
-    if let Ok(output) = crate::sandbox::harness_git(working_dir)
-        .args(["log", "--oneline", "-5"])
-        .output()
-        .await
+    if let Some(output) =
+        crate::sandbox::harness_git_output(working_dir, &["log", "--oneline", "-5"]).await
     {
         if output.status.success() {
             let log = String::from_utf8_lossy(&output.stdout);

@@ -732,21 +732,18 @@ static PENDING_SANDBOX_NOTIFIED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// A private temp root for sandboxed commands when the environment has no
-/// TMPDIR. Per process (one process serves one session); mode 0700 and a
-/// pid-suffixed name keep other users out and let the OS clean it up.
+/// TMPDIR. Created once per process (one process serves one session) with
+/// a random name and mode 0700 — predictable names let another local user
+/// pre-create the directory — and removed when the process exits.
 fn session_tmpdir() -> &'static std::path::Path {
-    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("rusty-sb-{}", std::process::id()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
-        }
-        #[cfg(not(unix))]
-        let _ = std::fs::create_dir_all(&dir);
-        dir
+        tempfile::Builder::new()
+            .prefix("rusty-sb-")
+            .tempdir()
+            .expect("private temp root")
     })
+    .path()
 }
 
 pub struct BashTool;
