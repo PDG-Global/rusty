@@ -138,12 +138,41 @@ fn api_base_wins_over_the_active_entry() {
 
 #[test]
 fn a_saved_key_is_not_sent_to_another_host() {
-    let m = mock();
     let home = home("saved", Some(SAVED));
-    let out = run(&home, &[], &["--api-base", &m.base, "--no-fast-model", "-p", "hi"]);
+    // A remote host with no key saved for it: Rusty stops before sending.
+    let out = run(
+        &home,
+        &[],
+        &["--api-base", "http://other-provider.invalid/v1", "--no-fast-model", "-p", "hi"],
+    );
     assert!(!out.status.success());
     assert!(stderr(&out).contains("No key for"), "{}", stderr(&out));
-    assert!(m.requests.recv_timeout(Duration::from_millis(300)).is_err());
+    // A server on this machine takes the request with no key at all, never
+    // the key saved for the other host.
+    let m = mock();
+    let out = run(&home, &[], &["--api-base", &m.base, "--no-fast-model", "-p", "hi"]);
+    let (_, auth) = m.requests.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("no request: {}", stderr(&out)));
+    assert_eq!(auth, "");
+}
+
+#[test]
+fn a_local_entry_without_a_key_runs_without_one() {
+    // What the wizard saves for a local server such as Ollama: an entry with
+    // no key. It runs (no setup loop) and sends no auth header.
+    let m = mock();
+    let settings = format!(
+        r#"{{
+  "models": [{{"group": "Local", "name": "ollama", "provider": "open_a_i",
+              "api_base": "{}", "model": "local-model"}}],
+  "active_model": "ollama"
+}}"#,
+        m.base
+    );
+    let home = home("local-entry", Some(&settings));
+    let out = run(&home, &[], &["--no-fast-model", "-p", "hi"]);
+    let (_, auth) = m.requests.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("no request: {}", stderr(&out)));
+    assert_eq!(auth, "");
+    assert!(!stderr(&out).contains("setup"), "{}", stderr(&out));
 }
 
 #[test]
@@ -184,11 +213,11 @@ fn saved_at(base: &str) -> String {
 fn a_preset_does_not_send_another_entrys_key() {
     let m = mock();
     let home = home("preset-key", Some(SAVED));
-    // --preset leaves no active entry; the saved key is for another host.
+    // --preset leaves no active entry; the saved key is for another host, so
+    // the local mock gets no key at all.
     let out = run(&home, &[], &["--preset", "openai", "--api-base", &m.base, "-p", "hi"]);
-    assert!(!out.status.success());
-    assert!(stderr(&out).contains("No key for"), "{}", stderr(&out));
-    assert!(m.requests.recv_timeout(Duration::from_millis(300)).is_err());
+    let (_, auth) = m.requests.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("no request: {}", stderr(&out)));
+    assert_eq!(auth, "");
     // Without --api-base the target is OpenAI, and no key is saved for it:
     // Rusty stops before sending anything.
     let out = run(&home, &[], &["--preset", "openai", "-p", "hi"]);
@@ -257,7 +286,11 @@ fn a_saved_key_does_not_follow_a_scheme_change() {
     let https_base = m.base.replacen("http://", "https://", 1);
     let home = home("scheme", Some(&saved_at(&https_base)));
     let out = run(&home, &[], &["--api-base", &m.base, "--no-fast-model", "-p", "hi"]);
-    assert!(!out.status.success());
-    assert!(stderr(&out).contains("No key for"), "{}", stderr(&out));
-    assert!(m.requests.recv_timeout(Duration::from_millis(300)).is_err());
+    // The mock is local, so the request goes, but without the https key or
+    // the entry's headers.
+    let (_, auth) = m.requests.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("no request: {}", stderr(&out)));
+    assert_eq!(auth, "");
+    let headers = m.headers.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(!headers.contains("x-entry-secret"), "{headers}");
+    assert!(!headers.contains("saved-key-must-stay"), "{headers}");
 }

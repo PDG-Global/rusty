@@ -535,6 +535,26 @@ pub fn api_origin(base: &str) -> Option<String> {
     Some(format!("{}://{}:{}", url.scheme(), host, port))
 }
 
+/// Whether a base URL points at this machine (`localhost`, 127.0.0.0/8 or
+/// `::1`). Local servers such as Ollama, llama.cpp or vLLM usually take no
+/// key, so Rusty can talk to them without one.
+pub fn is_local_base(base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// `RUSTY_API_KEY`, if set: an explicit choice that goes wherever Rusty is
 /// pointed.
 pub fn rusty_env_key() -> Option<String> {
@@ -1512,6 +1532,32 @@ mod tests {
         settings.fixup();
         assert_eq!(settings.models[0].api_base, "https://api.z.ai/api/coding/paas/v4");
         assert!(settings.notices.is_empty());
+    }
+
+    #[test]
+    fn local_bases_are_this_machine_only() {
+        for b in [
+            "http://localhost:11434/v1",
+            "http://LOCALHOST:8080",
+            "http://127.0.0.1:8000/v1",
+            "http://127.1.2.3",
+            "http://[::1]:11434/v1",
+            "https://localhost/v1",
+        ] {
+            assert!(is_local_base(b), "{b}");
+        }
+        for b in [
+            "https://api.openai.com/v1",
+            "http://local-llm:8000/v1",
+            "http://203.0.113.5:11434/v1",
+            "http://localhost.example.com/v1",
+            "http://evil.example\\@localhost/v1",
+            "ftp://localhost/",
+            "not a url",
+            "",
+        ] {
+            assert!(!is_local_base(b), "{b}");
+        }
     }
 
     #[test]

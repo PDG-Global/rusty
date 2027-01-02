@@ -20,11 +20,14 @@ pub struct OpenAiProvider {
 impl OpenAiProvider {
     pub fn new(config: ProviderConfig) -> Result<Self, RustyError> {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", config.api_key))
-                .map_err(|_| RustyError::Auth("Invalid API key".to_string()))?,
-        );
+        // No key (a local server that takes none): send no auth header.
+        if !config.api_key.is_empty() {
+            headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {}", config.api_key))
+                    .map_err(|_| RustyError::Auth("Invalid API key".to_string()))?,
+            );
+        }
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
         // Apply extra headers from provider config (e.g. Kimi routing headers).

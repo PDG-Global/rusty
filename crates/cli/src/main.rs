@@ -534,7 +534,10 @@ async fn main() -> Result<()> {
         .or_else(|| match entry_at_target {
             Some(entry) => settings.saved_key_for(&entry.name),
             None => settings.saved_key_for_origin(&target_base),
-        });
+        })
+        // A server on this machine (Ollama, llama.cpp, vLLM) usually takes no
+        // key: go without one rather than stop or rerun setup.
+        .or_else(|| rusty_core::is_local_base(&target_base).then(String::new));
     if api_key.is_none() && (args.api_base.is_some() || args.preset.is_some()) {
         eprintln!("No key for {target_origin}: none is saved for it.");
         eprintln!("Pass --api-key or set RUSTY_API_KEY.");
@@ -1632,7 +1635,9 @@ async fn run_tui(
                                     Some(entry) => {
                                         // Only a key meant for this entry: never one
                                         // saved for another provider.
-                                        let api_key = settings.resolve_api_key_for(&entry.name);
+                                        let api_key = settings.resolve_api_key_for(&entry.name).or_else(|| {
+                                            rusty_core::is_local_base(&entry.api_base).then(String::new)
+                                        });
                                         match api_key {
                                             Some(key) => {
                                                 let provider_config = ProviderConfig {
