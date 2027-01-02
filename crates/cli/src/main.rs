@@ -44,7 +44,8 @@ struct Args {
     #[arg(long)]
     api_base: Option<String>,
 
-    /// API provider preset (xiaomi, kimi, openai, ollama, deepseek)
+    /// API provider preset: xiaomi, kimi, deepseek, zhipu, minimax, openai, anthropic,
+    /// ollama, or an entry name such as kimi-global
     #[arg(long)]
     preset: Option<String>,
 
@@ -383,6 +384,10 @@ async fn main() -> Result<()> {
 
     // Load config
     let settings = Settings::load().await.unwrap_or_default();
+    // Say what loading changed about where requests go (before the TUI starts).
+    for notice in &settings.notices {
+        eprintln!("rusty: {notice}");
+    }
     let mut config = Config::default();
 
     // Fire-and-forget session cleanup: remove sessions older than 30 days
@@ -391,68 +396,28 @@ async fn main() -> Result<()> {
         let _ = rusty_core::ConversationSession::cleanup(&cleanup_dir).await;
     });
 
-    // Apply preset first (can be overridden by explicit flags)
+    // Apply preset first (can be overridden by explicit flags). Presets come
+    // from the same table as the setup wizard and /settings.
     if let Some(preset) = &args.preset {
-        match preset.as_str() {
-            "xiaomi" | "mimo" => {
-                config.api_base = Some("https://token-plan-cn.xiaomimimo.com/v1".to_string());
+        match rusty_core::setup_wizard::ProviderPreset::find(preset) {
+            Some(p) => {
+                config.api_base = Some(p.api_base.to_string());
+                config.provider_type = p.provider;
+                config.fast_model = p.fast_model.map(str::to_string);
+                config.temperature = p.temperature;
+                if config.context_window.is_none() {
+                    config.context_window = p.context_window;
+                }
                 if args.model.is_none() {
-                    config.model = "mimo-v2.5-pro".to_string();
+                    config.model = p.default_model.to_string();
                 }
             }
-            "kimi" | "moonshot" => {
-                config.fast_model = Some("kimi-for-coding-highspeed".to_string());
-                config.api_base = Some("https://api.kimi.com/coding/v1".to_string());
-                config.temperature = Some(1.0);
-                if args.model.is_none() {
-                    config.model = "kimi-for-coding".to_string();
-                }
-            }
-            "openai" => {
-                config.fast_model = Some("gpt-6-luna".to_string());
-                config.api_base = Some("https://api.openai.com/v1".to_string());
-                if args.model.is_none() {
-                    config.model = "gpt-6.1-sol".to_string();
-                }
-            }
-            "deepseek" => {
-                config.fast_model = Some("deepseek-flash".to_string());
-                config.api_base = Some("https://api.deepseek.com".to_string());
-                if args.model.is_none() {
-                    config.model = "deepseek-v4-pro".to_string();
-                }
-            }
-            "zhipu" | "glm" => {
-                config.fast_model = Some("glm-5.3-flash".to_string());
-                config.api_base = Some("https://api.z.ai/api/coding/paas/v4".to_string());
-                if args.model.is_none() {
-                    config.model = "glm-5.3".to_string();
-                }
-            }
-            "minimax" => {
-                config.fast_model = Some("MiniMax-M3.1-Flash".to_string());
-                config.api_base = Some("https://api.minimax.io/v1".to_string());
-                if args.model.is_none() {
-                    config.model = "MiniMax-M3".to_string();
-                }
-            }
-            "anthropic" | "claude" => {
-                config.fast_model = Some("claude-haiku-5-5".to_string());
-                config.api_base = Some("https://api.anthropic.com/v1".to_string());
-                config.provider_type = rusty_core::ProviderType::Anthropic;
-                if args.model.is_none() {
-                    config.model = "claude-sonnet-5-5".to_string();
-                }
-            }
-            "ollama" => {
-                config.api_base = Some("http://localhost:11434/v1".to_string());
-                if args.model.is_none() {
-                    config.model = "qwen3-coder:30b".to_string();
-                }
-            }
-            _ => {
+            None => {
                 eprintln!("Unknown preset: {preset}");
-                eprintln!("Available presets: xiaomi, kimi, openai, deepseek, zhipu, minimax, anthropic, ollama");
+                eprintln!(
+                    "Available presets: {}",
+                    rusty_core::setup_wizard::ProviderPreset::cli_choices().join(", ")
+                );
                 std::process::exit(1);
             }
         }
