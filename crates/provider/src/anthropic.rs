@@ -29,19 +29,22 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     pub fn new(config: ProviderConfig) -> Result<Self, RustyError> {
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", config.api_key))
-                .map_err(|_| RustyError::Auth("Invalid API key".to_string()))?,
-        );
+        // No key (a local server that takes none): send no auth headers.
+        if !config.api_key.is_empty() {
+            headers.insert(
+                reqwest::header::AUTHORIZATION,
+                reqwest::header::HeaderValue::from_str(&format!("Bearer {}", config.api_key))
+                    .map_err(|_| RustyError::Auth("Invalid API key".to_string()))?,
+            );
+            headers.insert(
+                "x-api-key",
+                reqwest::header::HeaderValue::from_str(&config.api_key)
+                    .map_err(|_| RustyError::Auth("Invalid API key".to_string()))?,
+            );
+        }
         headers.insert(
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/json"),
-        );
-        headers.insert(
-            "x-api-key",
-            reqwest::header::HeaderValue::from_str(&config.api_key)
-                .map_err(|_| RustyError::Auth("Invalid API key".to_string()))?,
         );
         headers.insert(
             "anthropic-version",

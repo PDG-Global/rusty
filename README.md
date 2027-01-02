@@ -59,9 +59,12 @@ rusty
 # A preset, with the key from the environment
 RUSTY_API_KEY=YOUR_KEY rusty --preset kimi
 
-# A local OpenAI-compatible server (Ollama, vLLM, llama.cpp, ...)
+# An OpenAI-compatible server on this machine (Ollama, vLLM, llama.cpp, ...): no key needed
 rusty --preset ollama
-rusty --api-base http://local-llm:8000/v1 --model qwen3-coder
+rusty --api-base http://localhost:8000/v1 --model qwen3-coder
+
+# One elsewhere on your network needs a key (any value, if it doesn't check)
+RUSTY_API_KEY=YOUR_KEY rusty --api-base http://local-llm:8000/v1 --model qwen3-coder
 ```
 
 Prefer the setup wizard or `RUSTY_API_KEY` over `--api-key`: a key on the command line ends up in your shell history and is visible to other users in the process list.
@@ -112,7 +115,7 @@ The API key is chosen for that endpoint, in this order:
 2. `OPENAI_API_KEY`, but only if the endpoint is `https://api.openai.com` or the `OPENAI_BASE_URL` you exported. A shell-wide OpenAI key is never sent to another provider.
 3. A key saved in Rusty: the active entry's key while requests still go to that entry's server, otherwise the key of a saved entry on the same server. A key is saved for one entry, whether it's in the settings file or the OS keyring, and never goes to another entry.
 
-Keys and an entry's custom headers stay with the server they were saved for. "Same server" means the same scheme, host and port. If `--api-base` or `--preset` points somewhere no key is saved for, Rusty stops before sending anything and asks for `--api-key` or `RUSTY_API_KEY`.
+Keys and an entry's custom headers stay with the server they were saved for. "Same server" means the same scheme, host and port. If `--api-base` or `--preset` points somewhere no key is saved for, Rusty stops before sending anything and asks for `--api-key` or `RUSTY_API_KEY`. The exception is a server on this machine (`localhost`, `127.0.0.1` or `::1`), such as Ollama: with no key for it, Rusty sends the request with no key at all.
 
 ### Settings File
 
