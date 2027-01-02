@@ -14,7 +14,7 @@ use rusty_agent::{Agent, AgentCallbacks};
 use rusty_core::CancelToken;
 use rusty_core::permissions::{PermissionDecision, PermissionRequest};
 use rusty_core::ContentBlock;
-use rusty_core::{Config, ConversationSession, CredentialManager, PermissionMode, Settings};
+use rusty_core::{Config, ConversationSession, PermissionMode, Settings};
 use rusty_core::setup_wizard::{run_setup_wizard, is_first_run};
 use rusty_core::config::ensure_restricted_dir;
 use rusty_provider::ProviderConfig;
@@ -57,8 +57,9 @@ struct Args {
     #[arg(long)]
     no_fast_model: bool,
 
-    /// API key
-    #[arg(long, env = "OPENAI_API_KEY")]
+    /// API key. Goes wherever Rusty is pointed, like RUSTY_API_KEY.
+    /// (A shell-wide OPENAI_API_KEY is only sent to OpenAI's API.)
+    #[arg(long)]
     api_key: Option<String>,
 
     /// Working directory
@@ -467,6 +468,9 @@ async fn main() -> Result<()> {
     }
 
     // CLI overrides (always win over presets, registry, and legacy settings)
+    if let Some(base) = args.api_base.clone() {
+        config.api_base = Some(base);
+    }
     if let Some(model) = args.model {
         config.model = model;
     }
@@ -494,20 +498,55 @@ async fn main() -> Result<()> {
     }
     config.verbose = args.verbose;
     config.permission_mode = args.permissions.into();
-    // Build provider — resolve API key in priority order:
-    //   1. --api-key CLI flag (highest priority)
-    //   2. RUSTY_API_KEY / OPENAI_API_KEY env vars
-    //   3. Per-model key from registry (model_registry[name].api_keys)
-    //   4. CredentialManager (keyring → settings.api_key)
-    //   5. Auto-launch setup wizard if nothing found
-    let api_key = args.api_key
-        .or_else(CredentialManager::env_api_key)
-        .or_else(|| if active_entry.is_some() { settings.resolve_active_api_key() } else { None })
-        .or_else(|| CredentialManager::resolve_api_key(&settings));
-    let api_base = config.resolve_api_base();
+    // Where requests go: --api-base, else the active entry, else (with no
+    // entry) --preset, the legacy base or OPENAI_BASE_URL. There is no
+    // built-in default, so a key never goes to a provider nobody chose.
+    let target_base = match &active_entry {
+        Some(entry) => Some(config.api_base.clone().unwrap_or_else(|| entry.api_base.clone())),
+        None => config.resolve_api_base(),
+    };
+    let Some(target_base) = target_base else {
+        eprintln!("No API endpoint configured.");
+        eprintln!("Run `rusty --setup`, or pass --preset or --api-base.");
+        std::process::exit(1);
+    };
+    let Some(target_origin) = rusty_core::api_origin(&target_base) else {
+        eprintln!("Not a usable API base URL: {target_base}");
+        eprintln!("It needs to start with http:// or https:// and name a host.");
+        std::process::exit(1);
+    };
+    // The active entry only counts while requests still go to its server:
+    // its saved key and its headers (which can carry auth) stay with it.
+    let entry_at_target = active_entry
+        .as_ref()
+        .filter(|e| rusty_core::api_origin(&e.api_base).as_ref() == Some(&target_origin));
+    let entry_headers = entry_at_target.and_then(|e| e.extra_headers.clone());
 
+    // The key, in order: --api-key or RUSTY_API_KEY (explicit, they go to the
+    // target); OPENAI_API_KEY only if the target is OpenAI's API or its
+    // OPENAI_BASE_URL; then a key saved for the target's origin.
+    let api_key = args
+        .api_key
+        .clone()
+        .filter(|k| !k.is_empty())
+        .or_else(rusty_core::rusty_env_key)
+        .or_else(|| rusty_core::openai_env_key_for(&target_base))
+        .or_else(|| match entry_at_target {
+            Some(entry) => settings.saved_key_for(&entry.name),
+            None => settings.saved_key_for_origin(&target_base),
+        });
+    if api_key.is_none() && (args.api_base.is_some() || args.preset.is_some()) {
+        eprintln!("No key for {target_origin}: none is saved for it.");
+        eprintln!("Pass --api-key or set RUSTY_API_KEY.");
+        std::process::exit(1);
+    }
     let api_key = match api_key {
         Some(key) => key,
+        None if is_headless => {
+            eprintln!("No API key configured.");
+            eprintln!("Run `rusty --setup`, or pass --api-key or set RUSTY_API_KEY.");
+            std::process::exit(1);
+        }
         None => {
             eprintln!("No API key configured.");
             eprintln!();
@@ -519,17 +558,10 @@ async fn main() -> Result<()> {
             if !completed {
                 std::process::exit(1);
             }
-
-            // Reload settings after wizard and re-resolve
-            let new_settings = Settings::load().await.unwrap_or_default();
-            let resolved = CredentialManager::resolve_api_key(&new_settings);
-            match resolved {
-                Some(key) => key,
-                None => {
-                    eprintln!("Error: Still no API key after setup. Please check your configuration.");
-                    std::process::exit(1);
-                }
-            }
+            // Everything above was read before setup. Start again rather than
+            // pair the new key with the old endpoint.
+            eprintln!("Setup complete! Run `rusty` again to start.");
+            return Ok(());
         }
     };
 
@@ -543,12 +575,12 @@ async fn main() -> Result<()> {
             entry.provider,
             ProviderConfig {
                 api_key,
-                api_base: config.api_base.clone().unwrap_or_else(|| entry.api_base.clone()),
+                api_base: target_base.clone(),
                 model: config.model.clone(),
                 max_tokens: config.max_tokens,
                 temperature: config.temperature,
                 thinking_budget: config.thinking_budget,
-                extra_headers: entry.extra_headers.clone(),
+                extra_headers: entry_headers.clone(),
             },
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -558,7 +590,7 @@ async fn main() -> Result<()> {
             config.provider_type,
             ProviderConfig {
                 api_key,
-                api_base,
+                api_base: target_base.clone(),
                 model: config.model.clone(),
                 max_tokens: config.max_tokens,
                 temperature: config.temperature,
@@ -574,8 +606,8 @@ async fn main() -> Result<()> {
     let fast_provider = build_fast_provider(
         active_entry.as_ref().map(|e| e.provider).unwrap_or(config.provider_type),
         fast_api_key,
-        config.api_base.clone().or_else(|| active_entry.as_ref().map(|e| e.api_base.clone())).unwrap_or_default(),
-        active_entry.as_ref().and_then(|e| e.extra_headers.clone()),
+        target_base.clone(),
+        entry_headers.clone(),
         &config.model,
         config.fast_model.as_deref(),
         config.temperature,
@@ -1554,9 +1586,9 @@ async fn run_tui(
                                 let mut settings = Settings::load().await.unwrap_or_default();
                                 match settings.models.iter().find(|m| m.name == model_key).cloned() {
                                     Some(entry) => {
-                                        let api_key = settings.resolve_api_key_for(&entry.name)
-                                            .or_else(|| CredentialManager::resolve_api_key(&settings))
-                                            .or_else(|| settings.api_key.clone());
+                                        // Only a key meant for this entry: never one
+                                        // saved for another provider.
+                                        let api_key = settings.resolve_api_key_for(&entry.name);
                                         match api_key {
                                             Some(key) => {
                                                 let provider_config = ProviderConfig {
