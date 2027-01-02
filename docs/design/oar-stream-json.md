@@ -1,0 +1,205 @@
+# Rusty as an OAR runtime: stream-json protocol
+
+Status: design. Companion to the OAR (Open Agent Runtime) adapter work that
+makes Rusty usable as a host-driven coding agent. This document defines the
+machine-readable protocol Rusty speaks when run without a screen. The OAR
+adapter itself lives upstream in `packages/oar/src/community/rusty/`; this
+document only pins what Rusty emits and accepts, so the adapter can be
+written against it without guessing.
+
+## Launch
+
+```text
+rusty --input-format stream-json --output-format stream-json \
+      --approval-mode <yolo|default> \
+      [--session-id <id> | --resume <id>] \
+      [--model <name>] [--system-prompt <text>] [--append-system-prompt <text>]
+```
+
+- `--input-format` / `--output-format` take `stream-json` only. Any other
+  value is an error. The two flags must appear together; the mode replaces
+  both `--prompt` and `--headless`.
+- `--session-id <id>` starts a new session under a host-chosen id.
+  `--resume <id>` restores a saved session. The two are mutually exclusive.
+  With neither, Rusty generates a fresh id (today's behaviour at
+  `crates/cli/src/main.rs`, the `args.resume` / UUID branch).
+- `--approval-mode default` sends permission requests to the host
+  (`can_use_tool`, below). `--approval-mode yolo` skips interactive
+  prompts only: plan mode, protected-path rules, rule denies and the
+  OS sandbox still apply. Yolo is not a synonym for Bypass mode and is
+  not shipped until the sandbox work it relies on lands.
+- The settings and credentials directory is `RUSTY_HOME` when set, else
+  `~/.rusty` (today's `Config::config_dir()`). Rusty refuses to start if
+  `RUSTY_HOME` is inside the working directory or a sandbox read/write
+  root: it holds the API key and the permanent allowlist.
+
+## Transport
+
+One JSON object per line on stdin and stdout. No other stdout output in
+this mode: no banners, no log lines, no setup wizard. Diagnostics go to
+stderr. Frames are emitted with a single `serde_json::to_string` and a
+trailing newline; because every string is JSON-escaped, tool output can
+never forge a frame or inject a newline that splits one (see Security).
+
+## Control handshake
+
+The first stdin frame must be a control request:
+
+```json
+{"type":"control_request","request_id":"<host-chosen>","request":{"subtype":"initialize","cwd":"<working dir>","model":"<optional>"}}
+```
+
+Rusty replies on stdout:
+
+```json
+{"type":"control_response","response":{"subtype":"success","request_id":"<echoed>","response":{"session_id":"<id>","model":"<resolved model>","rusty_version":"<CARGO_PKG_VERSION>"}}}
+```
+
+A user frame before `initialize` is an error: Rusty exits non-zero with a
+diagnostic on stderr rather than dropping into direct mode. A malformed
+`initialize` (missing or non-string `request_id`, unknown `subtype`) gets
+`{"subtype":"error", ...}` and the process exits.
+
+After the handshake, stdin frames are user turns:
+
+```json
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<prompt>"}]}}
+```
+
+One turn ends when Rusty emits a `result` frame. A second user frame
+while a turn is active is held until the active `result` (the host
+withdrawing it is not supported in v1; see Open questions).
+
+## Output frames
+
+All frames carry `session_id` (the id from `--session-id`/`--resume`, or
+the generated one) and a fresh `uuid` per frame.
+
+| Frame | Meaning |
+|---|---|
+| `system` / `subtype: "init"` | First frame of every turn: `session_id`, `cwd`, resolved `model`, `tools` (names of tools in effect). Also emitted once at startup after `initialize` succeeds. |
+| `assistant` | A message in progress. `content` blocks: `{"type":"text","text":"…"}` for deltas, `{"type":"thinking","thinking":"…"}` when thinking is shown, `{"type":"tool_use","id":…,"name":…,"input":{…}}` when a tool call completes. Partial tool-call input is accumulated from `ToolCallDelta` and emitted only as the completed block. |
+| `user` | Tool results: `content` blocks `{"type":"tool_result","tool_use_id":…,"content":"…","is_error":bool}`. Rusty's `ToolStatus` maps `Success`→`is_error:false`, `Error`/`Cancelled`→`is_error:true`. |
+| `result` | End of a turn. `subtype` is `"success"` when the agent finished normally, `"error"` when the turn failed or was aborted; `is_error` mirrors that. Carries `usage` (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, taken from the provider's `UsageInfo`), `duration_ms`, and `num_turns` (agent loop iterations). A `max_tokens` truncation is a normal result with `stop_reason: "max_tokens"` and auto-continuation already applied by the loop; it is not an error. |
+| `control_response` | Answer to a host control request (`initialize`, `interrupt`). `interrupt` aborts the active turn; the turn then ends with a `result` (`subtype:"error"`, `is_error:true`, `stop_reason:"interrupted"`). |
+| `control_request` | Rusty asking the host a question (`can_use_tool`, below). |
+
+Usage is emitted inside `result` only, from the last `Usage` stream
+event of the turn. Rusty does not emit partial-usage frames in v1.
+
+### Event mapping
+
+Rusty's stream events (`crates/provider/src/lib.rs`, `StreamEvent`) and
+agent callbacks (`crates/agent/src/loop.rs`, `AgentCallbacks`) map as:
+
+- `TextDelta` → `assistant` text block delta (accumulated per block;
+  one `assistant` frame per delta keeps the host's fold simple).
+- `ThinkingDelta` → `assistant` thinking block (only when thinking is
+  enabled and the provider emits it).
+- `ToolCallDelta` → accumulated until the call completes, then one
+  `assistant` `tool_use` block with the parsed JSON `input`.
+- Tool execution result → `user` `tool_result` block.
+- `Done` → `result` frame (loop already applied continuation/nudge
+  policy before `Done`).
+- `Error` → `result` frame with `is_error: true` and `stop_reason`
+  `"error"`, `error` string set; the process exits after the frame.
+- `Usage` → folded into the `result` frame.
+
+Rusty's sub-agents run in-process (`spawn_subagent`); child activity is
+not emitted as separate frames in v1. The session's attribution tier is
+therefore `none`/`opaque` in OAR terms: the host sees the parent turn
+only. Nested attribution is a follow-up, not a v1 requirement.
+
+## Approvals (`can_use_tool`)
+
+In `--approval-mode default`, when the permission tier reaches the
+interactive callback, Rusty sends a control request instead of drawing a
+terminal prompt:
+
+```json
+{"type":"control_request","request_id":"<rusty-generated>","request":{"subtype":"can_use_tool","tool_name":"bash","input":{…},"description":"<raw command as it will run>","display_text":"<escaped preview>","choices":["allow_once","allow_session","deny"]}}
+```
+
+`input` is the tool's parsed input object (the same object echoed back
+on allow). `description` carries the raw command string exactly as it
+will run, with no truncation. `display_text` is the same content with
+control and invisible characters escaped visibly (the terminal prompt's
+escaping rules, shared with the TUI). `choices` is always
+`["allow_once","allow_session","deny"]`: a remote host never receives
+`allow_always`, because an always grant writes a standing rule into
+`RUSTY_HOME` that applies to every project.
+
+The host answers with a `control_response`:
+
+```json
+{"type":"control_response","response":{"subtype":"success","request_id":"<echoed>","response":{"behavior":"allow","updatedInput":{…}}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"<echoed>","response":{"behavior":"deny","message":"<optional reason>"}}}
+```
+
+Mapping: `behavior:"allow"` with no `updatedInput` (or an echo of the
+original) → `AllowOnce`. `behavior:"allow"` with
+`"updatedInput"` plus a `"session": true` marker field → `AllowSession`.
+`behavior:"deny"` → `Deny(message or default)`. A deny with a non-empty
+`message` is also the "tell Rusty what to do instead" path: the reason
+is fed back to the agent as the next user turn's context, matching the
+terminal prompt's deny-with-reason behaviour.
+
+Fail closed, always: a malformed reply, a reply with the wrong
+`request_id`, a late reply (no reply within the configured timeout),
+or a missing reply is a deny. An unknown `behavior` value is a deny.
+Nothing on stdin is parsed as an allow except a well-formed
+`control_response` matching the outstanding `request_id`. This replaces
+the interactive `PermissionCallback` implementation only in stream-json
+mode; TUI and headless modes keep their existing prompts.
+
+## Sessions
+
+Sessions persist exactly as today: `ConversationSession` JSON under
+`RUSTY_HOME/sessions/<project_hash>/`, keyed by session id. `--resume`
+loads by id; `--session-id` with an existing id for the current project
+loads it as well (host-chosen ids are idempotent), otherwise starts
+fresh. A session saved by one `RUSTY_HOME` is invisible to another.
+
+## Security
+
+- **Framing.** Every frame is one `serde_json` serialization plus a
+  newline. Tool output, file contents and model text only ever appear
+  inside JSON string values, so they cannot forge a `result` or
+  `can_use_tool` frame or split a frame with an embedded newline.
+- **Approvals fail closed** (above). Timeout is a deny.
+- **Yolo is not Bypass.** Yolo removes only the interactive prompt
+  tier. Plan mode, protected-path denies, rule denies and the OS
+  sandbox are unaffected, and yolo does not ship until the sandbox
+  lands.
+- **`RUSTY_HOME` isolation.** The directory holding the API key and
+  allowlist is never a sandbox read/write root and never inside the
+  workspace; Rusty refuses to start otherwise.
+- **Environment.** When launched by a host, the daemon's environment
+  (agent tokens, host variables) must not reach sandboxed commands.
+  This is an env allowlist on the bash tool's child environment, not a
+  denylist, and is tested with a host token present in Rusty's own
+  environment.
+
+## Open questions
+
+- Queue/withdraw of a second user frame during an active turn: v1 holds
+  it until `result`; withdraw support depends on whether the agent loop
+  can safely drop a queued turn.
+- `interrupt` semantics when the loop is blocked inside a tool call:
+  cancellation is cooperative (`CancelToken`); the `result` may lag the
+  interrupt until the tool returns.
+- Effort/thinking levels over the protocol: v1 takes `--thinking-level`
+  and `--thinking-budget` on the command line only; `initialize` may
+  carry them later.
+- Nested sub-agent attribution: out of v1.
+
+## Sequencing
+
+1. `RUSTY_HOME` (core config choke point) and `--session-id` /
+   `--approval-mode` plumbing.
+2. This protocol mode in the CLI (flags, handshake, frame emission).
+3. Host approvals via `PermissionCallback`, reviewed against the
+   security requirements above.
+4. The OAR adapter (`packages/oar/src/community/rusty/`) and its
+   behaviour suite (`OAR_TEST=rusty pnpm sea-trial`), submitted
+   upstream once green here.
