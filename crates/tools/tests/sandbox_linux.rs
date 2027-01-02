@@ -22,6 +22,19 @@ use rusty_core::sandbox::{
     build_plan, prepare_spawn, NetworkPolicy, ProcVisibility, SandboxPlan, SandboxStatus,
 };
 
+/// Report to the real stdout, outside the test harness's capture. A
+/// passing test's captured stdout/stderr is discarded, so a skip reported
+/// with `println!`/`eprintln!` never appears in a green CI run — and a
+/// silent skip looks exactly like a pass. Opening `/dev/stdout` gives a
+/// fresh fd the harness does not intercept, so the skip is countable from
+/// the log.
+fn report(msg: &str) {
+    use std::io::Write as _;
+    if let Ok(mut out) = std::fs::OpenOptions::new().append(true).open("/dev/stdout") {
+        let _ = writeln!(out, "[sandbox-linux] {msg}");
+    }
+}
+
 /// Two sibling directories under one unallowed parent: `work` is the
 /// workspace and TMPDIR (read-write), `outside` is HOME-shaped space where
 /// everything except the named grants must be denied.
@@ -391,7 +404,10 @@ fn io_uring_socket_creation_denied() {
     };
     let (rc_out, errno_out) = parse(&outside_text);
     if rc_out == -1 && errno_out == 1 {
-        eprintln!("skipping: this host denies io_uring itself (EPERM outside the sandbox)");
+        // Not `eprintln!`: a passing test's captured output is discarded,
+        // so the skip must be written to the real stdout to be visible in
+        // a green CI log (a silent skip would look exactly like a pass).
+        report("SKIP io_uring_socket_creation_denied: this host denies io_uring itself (EPERM outside the sandbox); the seccomp denial is not distinguishable here");
         return;
     }
 

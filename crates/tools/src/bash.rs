@@ -814,31 +814,42 @@ impl Tool for BashTool {
             })?;
             let mut host_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
                 std::env::vars_os().collect();
-            // A private temp root per command when none is set: a shared
-            // /tmp is an IPC surface the sandbox should not hand out. A
-            // random 0700 directory, removed when the command finishes.
-            if !host_env.iter().any(|(k, _)| k == "TMPDIR") {
-                let tmp = tempfile::Builder::new()
-                    .prefix("rusty-sb-")
-                    .tempdir()
-                    .map_err(|e| {
-                        rusty_core::RustyError::Tool(format!(
-                            "Sandbox: cannot create the private temp root: {e}"
-                        ))
-                    })?;
-                host_env.push((
-                    std::ffi::OsString::from("TMPDIR"),
-                    tmp.path().to_path_buf().into_os_string(),
-                ));
-                _temp_guard = Some(tmp);
+            // A private temp root per command: a shared /tmp is an IPC
+            // surface the sandbox should not hand out, and the host's
+            // TMPDIR is not the command's to own either — only this
+            // directory is granted. A random 0700 directory, removed when
+            // the command finishes. When the host names a TMPDIR, the
+            // private root is created inside it (the user's chosen
+            // filesystem); nothing ever grants the host directory itself.
+            let host_tmpdir = host_env
+                .iter()
+                .find(|(k, _)| k == "TMPDIR")
+                .map(|(_, v)| std::path::PathBuf::from(v));
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("rusty-sb-");
+            let tmp = match &host_tmpdir {
+                Some(base) => builder.tempdir_in(base),
+                None => builder.tempdir(),
             }
+            .map_err(|e| {
+                rusty_core::RustyError::Tool(format!(
+                    "Sandbox: cannot create the private temp root: {e}"
+                ))
+            })?;
+            host_env.retain(|(k, _)| k != "TMPDIR");
+            host_env.push((
+                std::ffi::OsString::from("TMPDIR"),
+                tmp.path().to_path_buf().into_os_string(),
+            ));
+            _temp_guard = Some(tmp);
             let plan = rusty_core::sandbox::build_plan(
                 &canon,
                 &host_env,
                 rusty_core::sandbox::NetworkPolicy::Denied,
             );
             // Git identity is passed explicitly: the config files that hold
-            // it are not readable inside the sandbox.
+            // it are not readable inside the sandbox. A value the host
+            // already sets wins — it is the caller's explicit choice.
             let mut child_env = plan.child_env.clone();
             if let Some((name, email)) = rusty_core::sandbox::git_identity(&canon).await {
                 for (k, v) in [
@@ -847,7 +858,9 @@ impl Tool for BashTool {
                     ("GIT_AUTHOR_EMAIL", &email),
                     ("GIT_COMMITTER_EMAIL", &email),
                 ] {
-                    child_env.push((std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
+                    if !child_env.iter().any(|(ek, _)| ek == k) {
+                        child_env.push((std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
+                    }
                 }
             }
             cmd.env_clear();

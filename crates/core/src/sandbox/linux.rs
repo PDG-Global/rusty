@@ -135,7 +135,9 @@ pub fn attach(cmd: &mut std::process::Command, plan: SandboxPlan) -> Result<Sand
     }
 
     let rules = prepare_rules(&plan)?;
-    let filter = build_socket_filter(plan.network);
+    // The filter buffer is allocated here, in the parent: the pre-exec
+    // hook must not allocate after fork.
+    let mut filter = build_socket_filter(plan.network);
 
     let mut handled = HANDLED_ALL;
     if abi >= IOCTL_DEV_ABI {
@@ -147,11 +149,8 @@ pub fn attach(cmd: &mut std::process::Command, plan: SandboxPlan) -> Result<Sand
 
     unsafe {
         cmd.pre_exec(move || {
-            apply(&ruleset_attr, &rules, &filter).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("OS sandbox (Landlock + seccomp, Linux): {e}"),
-                )
+            apply(&ruleset_attr, &rules, &mut filter).map_err(|e| {
+                std::io::Error::other(format!("OS sandbox (Landlock + seccomp, Linux): {e}"))
             })
         });
     }
@@ -159,9 +158,16 @@ pub fn attach(cmd: &mut std::process::Command, plan: SandboxPlan) -> Result<Sand
 }
 
 /// Prepare the rule set in the parent: open every path here (O_PATH,
-/// `O_NOFOLLOW`, with a symlink check) and convert to C strings here, so
-/// the child never allocates and never opens by path. No second
+/// `openat2` with `RESOLVE_NO_SYMLINKS`) and convert to C strings here,
+/// so the child never allocates and never opens by path. No second
 /// canonicalisation: the parent's open is the resolution.
+///
+/// `RESOLVE_NO_SYMLINKS` is what makes the open trustworthy: `O_NOFOLLOW`
+/// protects only the last component, so a path with a missing tail (not
+/// yet created) could be redirected through a symlink planted anywhere in
+/// its prefix between validation and this open. The kernel now refuses
+/// the open if *any* component is a symlink. Landlock (required below)
+/// needs kernel 5.19+, so `openat2` (5.6+) is always present.
 fn prepare_rules(plan: &SandboxPlan) -> Result<Vec<PreparedRule>, String> {
     let mut rules = Vec::new();
     let mut add = |path: &Path, allowed_access: u64, required: bool, follow: bool| {
@@ -177,10 +183,27 @@ fn prepare_rules(plan: &SandboxPlan) -> Result<Vec<PreparedRule>, String> {
             });
             return Ok::<(), String>(());
         }
-        let flags = libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-        // SAFETY: O_PATH open of a prepared C string; the fd is carried
-        // into the child and closed when the rule is dropped.
-        let fd = unsafe { libc::open(c.as_ptr(), flags) };
+        // openat2(RESOLVE_NO_SYMLINKS): no component of the path may be a
+        // symlink, so the object this rule grants is exactly the one that
+        // passed validation — a swapped-in symlink anywhere along the way
+        // fails the open instead of redirecting the grant.
+        // SAFETY: all-zero open_how is a valid init (flags/mode/resolve 0),
+        // then set every field we care about.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_NO_SYMLINKS;
+        // SAFETY: syscall with a prepared C string and a valid open_how;
+        // the fd is carried into the child and closed when the rule drops.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                libc::AT_FDCWD,
+                c.as_ptr(),
+                &how as *const libc::open_how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
+        let fd = fd as libc::c_int;
         if fd < 0 {
             let err = std::io::Error::last_os_error();
             let code = err.raw_os_error();
@@ -193,9 +216,10 @@ fn prepare_rules(plan: &SandboxPlan) -> Result<Vec<PreparedRule>, String> {
                 path.display()
             ));
         }
-        // O_PATH | O_NOFOLLOW on a symlink succeeds and refers to the link
-        // itself; a rule on that would grant the wrong object. Treat a
-        // symlink fd like the ELOOP case above.
+        // Belt and braces: O_PATH on a symlink succeeds and refers to the
+        // link itself. RESOLVE_NO_SYMLINKS already refuses that; re-check
+        // so a wrong object can never carry a rule even if the resolution
+        // flags were misapplied.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         let st_rc = unsafe { libc::fstat(fd, &mut st) };
         if st_rc != 0 || st.st_mode & libc::S_IFMT == libc::S_IFLNK {
@@ -275,7 +299,7 @@ fn probe_abi() -> Result<i64, String> {
 fn apply(
     ruleset_attr: &RulesetAttr,
     rules: &[PreparedRule],
-    filter: &[libc::sock_filter],
+    filter: &mut Vec<libc::sock_filter>,
 ) -> Result<(), String> {
     // New session: no controlling terminal, so /dev/tty and TIOCSTI are out.
     // SAFETY: plain syscall.
@@ -489,8 +513,9 @@ fn build_socket_filter(network: NetworkPolicy) -> Vec<libc::sock_filter> {
     prog
 }
 
-fn seccomp_install(filter: &[libc::sock_filter]) -> Result<(), String> {
-    let mut prog = filter.to_vec();
+fn seccomp_install(prog: &mut Vec<libc::sock_filter>) -> Result<(), String> {
+    // No copy: the buffer was allocated in the parent, and the pre-exec
+    // hook must not allocate after fork.
     let mut fprog = libc::sock_fprog {
         len: prog.len() as u16,
         filter: prog.as_mut_ptr(),
