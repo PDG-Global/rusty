@@ -1,7 +1,6 @@
 // Copyright (C) 2026 PDG Global Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -391,25 +390,16 @@ fn classify_single_command(cmd: &str) -> BashClassification {
     // Commands that are always safe (read-only)
     match bin {
         "ls" | "cat" | "grep" | "rg" | "wc" | "head" | "tail" | "echo" | "pwd" | "which"
-        | "whoami" | "date" | "uname" | "file" | "stat" | "du" | "df" | "tree" | "less"
-        | "more" | "type" | "help" | "man" | "info" | "true" | "false" | "test" | "[" | "diff"
-        | "comm" | "uniq" | "cut" | "tr" | "basename" | "dirname" | "realpath" | "readlink"
-        | "hostname" | "id" | "groups" | "tty" | "stty" | "clear" | "history" | "strings"
-        | "hexdump" | "od" | "xxd" | "md5sum" | "sha256sum" => {
+        | "whoami" | "date" | "uname" | "file" | "stat" | "du" | "df" | "less" | "more"
+        | "type" | "help" | "man" | "info" | "true" | "false" | "test" | "[" | "diff" | "comm"
+        | "cut" | "tr" | "basename" | "dirname" | "realpath" | "readlink" | "hostname" | "id"
+        | "groups" | "tty" | "stty" | "clear" | "history" | "strings" | "hexdump" | "od"
+        | "xxd" | "md5sum" | "sha256sum" => {
             return BashClassification::ReadOnly;
         }
-        // sed: read-only unless -i (in-place edit) or w (write to file)
-        "sed" => {
-            if parts.iter().any(|a| *a == "-i" || a.starts_with("-i")) {
-                return BashClassification::Write;
-            }
-            let full = parts[1..].join(" ");
-            // sed 'w filename' writes pattern space to a file
-            if Regex::new(r"(?:^|[;\s|])w\s+\S").unwrap().is_match(&full) {
-                return BashClassification::Write;
-            }
-            return BashClassification::ReadOnly;
-        }
+        // sed: read-only only when every script is one we can read and it
+        // has no command that writes a file or runs one
+        "sed" => return classify_sed(&parts[1..]),
         // awk: read-only in typical usage; detect write patterns
         "awk" | "gawk" | "mawk" => {
             let full = parts[1..].join(" ");
@@ -442,6 +432,14 @@ fn classify_single_command(cmd: &str) -> BashClassification {
             if full.contains("-exec") || full.contains("-ok") {
                 return BashClassification::Execute;
             }
+            // -delete removes files; -fprint, -fprint0, -fprintf and -fls
+            // write their output to a file.
+            if parts[1..]
+                .iter()
+                .any(|a| *a == "-delete" || a.starts_with("-fprint") || *a == "-fls")
+            {
+                return BashClassification::Write;
+            }
             return BashClassification::ReadOnly;
         }
         // command: read-only only for -v/-V (query), otherwise executes
@@ -454,7 +452,26 @@ fn classify_single_command(cmd: &str) -> BashClassification {
         // sort: read-only unless -o (output to file)
         "sort" => {
             let full = parts[1..].join(" ");
+            // --compress-program runs the named program.
+            if full.contains("--compress") {
+                return BashClassification::Execute;
+            }
             if full.contains("-o") {
+                return BashClassification::Write;
+            }
+            return BashClassification::ReadOnly;
+        }
+        // tree: read-only unless -o (output to file)
+        "tree" => {
+            if parts[1..].iter().any(|a| a.starts_with("-o")) {
+                return BashClassification::Write;
+            }
+            return BashClassification::ReadOnly;
+        }
+        // uniq: a second file argument is an output file
+        "uniq" => {
+            let operands = parts[1..].iter().filter(|a| !a.starts_with('-')).count();
+            if operands >= 2 {
                 return BashClassification::Write;
             }
             return BashClassification::ReadOnly;
@@ -472,9 +489,14 @@ fn classify_single_command(cmd: &str) -> BashClassification {
         return classify_cargo_subcommand(&parts[1..]);
     }
 
-    // npm/npx subcommands
-    if bin == "npm" || bin == "npx" {
+    // npm subcommands
+    if bin == "npm" {
         return classify_npm_subcommand(&parts[1..]);
+    }
+
+    // npx runs a package, fetching it first if needed
+    if bin == "npx" {
+        return BashClassification::Execute;
     }
 
     // pip subcommands
@@ -508,6 +530,214 @@ fn classify_single_command(cmd: &str) -> BashClassification {
 
     // Default: anything we don't recognize is write
     BashClassification::Write
+}
+
+/// `sed` is read-only only when it edits nothing in place, reads no script
+/// file, and every script parses as commands that neither write a file (`w`,
+/// `W`, the `w` flag of `s`) nor run one (`e`, the `e` flag of `s`), nor read
+/// another file (`r`, `R`). Anything unclear asks.
+fn classify_sed(args: &[&str]) -> BashClassification {
+    let mut scripts: Vec<String> = Vec::new();
+    let mut saw_e = false;
+    let mut positional: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        let a_unq = a.trim_matches(|c| c == '\'' || c == '"');
+        if a == "--" {
+            // Everything after is an operand; the first one is the script
+            // unless -e / --expression gave one.
+            if positional.is_none() {
+                positional = args.get(i + 1).copied();
+            }
+            break;
+        } else if let Some(long) = a.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or(long);
+            match name {
+                "in-place" | "file" => return BashClassification::Write,
+                // takes a value; skip it so it isn't read as the script
+                "line-length" if !long.contains('=') => i += 1,
+                "expression" => {
+                    saw_e = true;
+                    match long.split_once('=') {
+                        Some((_, v)) => scripts.push(v.to_string()),
+                        None => {
+                            i += 1;
+                            scripts.push(args.get(i).copied().unwrap_or("").to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if a_unq.starts_with('-') && a_unq.len() > 1 {
+            // A cluster of short options, e.g. -n, -nE, -ne 'script'.
+            let flags = &a_unq[1..];
+            for (k, c) in flags.char_indices() {
+                match c {
+                    // -i (GNU) / -I (BSD) edit in place; -f reads a script file
+                    'i' | 'I' | 'f' => return BashClassification::Write,
+                    // -l N: the next argument is its value, not the script
+                    'l' => {
+                        if flags[k + 1..].is_empty() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    'e' => {
+                        saw_e = true;
+                        let rest = &flags[k + 1..];
+                        if rest.is_empty() {
+                            i += 1;
+                            scripts.push(args.get(i).copied().unwrap_or("").to_string());
+                        } else {
+                            scripts.push(rest.to_string());
+                        }
+                        break;
+                    }
+                    // -n, -E, -r, -s, -u, -z: output and regex options
+                    _ => {}
+                }
+            }
+        } else if positional.is_none() {
+            positional = Some(a);
+        }
+        i += 1;
+    }
+    if !saw_e {
+        match positional {
+            Some(p) => scripts.push(p.to_string()),
+            None => return BashClassification::ReadOnly, // bare `sed`: usage error
+        }
+    }
+    for script in &scripts {
+        let script = strip_shell_quotes(script);
+        if !sed_script_is_read_only(&script) {
+            return BashClassification::Write;
+        }
+    }
+    BashClassification::ReadOnly
+}
+
+/// Remove one layer of matching single or double quotes.
+fn strip_shell_quotes(s: &str) -> String {
+    let b = s.as_bytes();
+    if b.len() >= 2 && (b[0] == b'\'' || b[0] == b'"') && b[b.len() - 1] == b[0] {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// A small sed script reader: true only if every command is understood and
+/// none writes a file, runs one or reads another file.
+fn sed_script_is_read_only(script: &str) -> bool {
+    let c: Vec<char> = script.chars().collect();
+    let n = c.len();
+    let mut i = 0;
+    // Skip a delimited section starting after the opening delimiter; returns
+    // the index just past the closing delimiter, or None if unterminated.
+    let skip_delimited = |mut j: usize, d: char| -> Option<usize> {
+        while j < n {
+            if c[j] == '\\' {
+                j += 2;
+                continue;
+            }
+            if c[j] == d {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        None
+    };
+    while i < n {
+        let ch = c[i];
+        // Separators, blocks, negation and address syntax
+        if ch.is_whitespace()
+            || matches!(ch, ';' | '{' | '}' | '!' | ',' | '$' | '~' | '+')
+            || ch.is_ascii_digit()
+        {
+            i += 1;
+            continue;
+        }
+        if ch == '/' {
+            match skip_delimited(i + 1, '/') {
+                Some(j) => {
+                    i = j;
+                    // regex address flags I / M
+                    while i < n && matches!(c[i], 'I' | 'M') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if ch == '\\' {
+            // \cREGEXc address
+            let Some(&d) = c.get(i + 1) else { return false };
+            match skip_delimited(i + 2, d) {
+                Some(j) => {
+                    i = j;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        match ch {
+            's' | 'y' => {
+                let Some(&d) = c.get(i + 1) else { return false };
+                if d == '\\' || d == '\n' {
+                    return false;
+                }
+                let Some(j) = skip_delimited(i + 2, d) else {
+                    return false;
+                };
+                let Some(j) = skip_delimited(j, d) else {
+                    return false;
+                };
+                i = j;
+                if ch == 's' {
+                    // Flags: only g, p, i, I, m, M and a number are read-only.
+                    while i < n
+                        && (matches!(c[i], 'g' | 'p' | 'i' | 'I' | 'm' | 'M')
+                            || c[i].is_ascii_digit())
+                    {
+                        i += 1;
+                    }
+                    if i < n && !(c[i].is_whitespace() || matches!(c[i], ';' | '}')) {
+                        return false; // e, w or anything unknown
+                    }
+                }
+            }
+            // a, i, c: text up to the end of the line
+            'a' | 'i' | 'c' => {
+                while i < n && c[i] != '\n' {
+                    i += 1;
+                }
+            }
+            // labels and branches: up to ; or the end of the line
+            ':' | 'b' | 't' | 'T' => {
+                i += 1;
+                while i < n && c[i] != '\n' && c[i] != ';' {
+                    i += 1;
+                }
+            }
+            // Commands that only touch the pattern/hold space or print
+            'p' | 'P' | 'd' | 'D' | 'n' | 'N' | 'g' | 'G' | 'h' | 'H' | 'x' | 'l' | 'q' | 'Q'
+            | '=' | 'z' | 'F' | '#' => {
+                if ch == '#' {
+                    while i < n && c[i] != '\n' {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            // e, w, W, r, R, v and anything unknown
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn classify_git_subcommand(args: &[&str]) -> BashClassification {
@@ -558,12 +788,134 @@ fn classify_git_subcommand(args: &[&str]) -> BashClassification {
         return BashClassification::Write;
     }
 
+    let rest = &args[1..];
+
+    // Options that run a program: --upload-pack / --receive-pack / --exec
+    // (ls-remote, archive --remote) and grep's -O / --open-files-in-pager.
+    if rest.iter().any(|a| {
+        a.starts_with("--upload-pack")
+            || a.starts_with("--receive-pack")
+            || a.starts_with("--exec")
+            || (sub == "grep" && (a.starts_with("-O") || a.starts_with("--open-files")))
+    }) {
+        return BashClassification::Execute;
+    }
+
+    // --output=<file> (diff, log, show and friends) writes wherever it
+    // points. Git accepts unambiguous prefixes of long options, so any
+    // `--out…` counts.
+    if rest.iter().any(|a| a.starts_with("--out")) {
+        return BashClassification::Write;
+    }
+
     match sub {
+        "branch" => classify_git_listing(rest, GIT_BRANCH_LIST_FLAGS),
+        "tag" => classify_git_listing(rest, GIT_TAG_LIST_FLAGS),
+        "remote" => classify_git_remote(rest),
         // Read-only git subcommands
-        "status" | "log" | "diff" | "show" | "branch" | "tag" | "remote" | "blame" | "shortlog"
-        | "describe" | "rev-parse" | "rev-list" | "ls-files" | "ls-remote" | "ls-tree"
-        | "cat-file" | "for-each-ref" | "symbolic-ref" | "name-rev" | "count-objects"
-        | "version" | "help" | "archive" | "grep" => BashClassification::ReadOnly,
+        "status" | "log" | "diff" | "show" | "blame" | "shortlog" | "describe" | "rev-parse"
+        | "rev-list" | "ls-files" | "ls-remote" | "ls-tree" | "cat-file" | "for-each-ref"
+        | "symbolic-ref" | "name-rev" | "count-objects" | "version" | "help" | "grep" => {
+            BashClassification::ReadOnly
+        }
+        _ => BashClassification::Write,
+    }
+}
+
+/// Flags that keep `git branch` a listing. Anything else (a name to create,
+/// -d, -m, -c, -u, --edit-description…) changes the repository.
+const GIT_BRANCH_LIST_FLAGS: &[&str] = &[
+    "-a",
+    "--all",
+    "-r",
+    "--remotes",
+    "-v",
+    "-vv",
+    "--verbose",
+    "--show-current",
+    "--list",
+    "-l",
+    "-i",
+    "--ignore-case",
+    "--no-color",
+    "--color",
+    "--no-column",
+    "--column",
+    "--no-abbrev",
+    "--abbrev",
+    "--sort",
+    "--format",
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+];
+
+/// Flags that keep `git tag` a listing. Anything else (a name to create,
+/// -d, -a, -s, -f, -m…) changes the repository.
+const GIT_TAG_LIST_FLAGS: &[&str] = &[
+    "-l",
+    "--list",
+    "-n",
+    "-i",
+    "--ignore-case",
+    "--no-color",
+    "--color",
+    "--no-column",
+    "--column",
+    "--sort",
+    "--format",
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+];
+
+/// Flags in the lists above that take the next argument as a commit.
+const GIT_LIST_VALUE_FLAGS: &[&str] = &[
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+];
+
+/// `git branch` / `git tag` are read-only only in their listing forms: every
+/// flag is a listing flag, and a bare argument is either the commit after a
+/// value flag or a pattern after `--list` / `-l`.
+fn classify_git_listing(args: &[&str], allowed: &[&str]) -> BashClassification {
+    let listing = args.iter().any(|a| *a == "--list" || *a == "-l");
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a.starts_with('-') {
+            let name = a.split('=').next().unwrap_or(a);
+            // `-n<num>` (tag: lines of annotation to show)
+            let is_n = allowed.contains(&"-n")
+                && a.starts_with("-n")
+                && a[2..].bytes().all(|b| b.is_ascii_digit());
+            if !allowed.contains(&name) && !is_n {
+                return BashClassification::Write;
+            }
+            if GIT_LIST_VALUE_FLAGS.contains(&a) {
+                i += 1; // the commit it takes
+            }
+        } else if !listing {
+            return BashClassification::Write;
+        }
+        i += 1;
+    }
+    BashClassification::ReadOnly
+}
+
+/// `git remote` is read-only for listing (`-v`), `show` and `get-url`.
+fn classify_git_remote(args: &[&str]) -> BashClassification {
+    match args.first() {
+        None => BashClassification::ReadOnly,
+        Some(&"-v") | Some(&"--verbose") if args.len() == 1 => BashClassification::ReadOnly,
+        Some(&"show") | Some(&"get-url") => BashClassification::ReadOnly,
         _ => BashClassification::Write,
     }
 }
@@ -583,9 +935,17 @@ fn classify_cargo_subcommand(args: &[&str]) -> BashClassification {
     }
 
     match sub {
-        "check" | "clippy" | "test" | "doc" | "tree" | "metadata" | "version" | "help"
-        | "search" | "verify-project" | "locate-project" | "manifest" | "read-manifest"
-        | "rustc" | "rustdoc" => BashClassification::ReadOnly,
+        "version" | "help" | "search" | "verify-project" | "locate-project" => {
+            BashClassification::ReadOnly
+        }
+        // Resolving dependencies can query rustc, which a project's cargo
+        // config can replace with a wrapper; --no-deps skips that.
+        "metadata" if args[1..].contains(&"--no-deps") => BashClassification::ReadOnly,
+        // These compile the package, which runs its build scripts and proc
+        // macros (and, for test, the tests themselves), or call rustc, which
+        // a project's cargo config can replace: project code.
+        "check" | "clippy" | "test" | "doc" | "rustc" | "rustdoc" | "build" | "run" | "bench"
+        | "tree" | "metadata" | "b" | "c" | "t" | "r" | "d" => BashClassification::Execute,
         _ => BashClassification::Write,
     }
 }
@@ -596,9 +956,21 @@ fn classify_npm_subcommand(args: &[&str]) -> BashClassification {
         None => return BashClassification::ReadOnly,
     };
 
+    let rest = &args[1..];
     match sub {
-        "list" | "ls" | "outdated" | "view" | "info" | "search" | "whoami" | "version" | "help"
-        | "config" | "prefix" | "root" | "bin" => BashClassification::ReadOnly,
+        "list" | "ls" | "outdated" | "view" | "info" | "search" | "whoami" | "help" | "prefix"
+        | "root" | "bin" => BashClassification::ReadOnly,
+        // Bare `npm version` prints versions; with an argument it bumps the
+        // version, commits and tags.
+        "version" if rest.iter().all(|a| a.starts_with('-')) => BashClassification::ReadOnly,
+        // `config list` hides tokens; `config get` can print one, and
+        // `config set` / `delete` / `edit` write ~/.npmrc.
+        "config"
+            if matches!(rest.first(), Some(&"list") | Some(&"ls"))
+                && !rest.iter().any(|a| a.starts_with("--json")) =>
+        {
+            BashClassification::ReadOnly
+        }
         _ => BashClassification::Write,
     }
 }
@@ -811,16 +1183,238 @@ mod tests {
             BashClassification::ReadOnly
         );
         assert_eq!(
-            classify_bash_command("cargo check"),
-            BashClassification::ReadOnly
-        );
-        assert_eq!(
-            classify_bash_command("cargo test"),
+            classify_bash_command("cargo fmt --check"),
             BashClassification::ReadOnly
         );
         assert_eq!(
             classify_bash_command("npm list"),
             BashClassification::ReadOnly
+        );
+    }
+
+    fn assert_class(cases: &[&str], want: BashClassification) {
+        for c in cases {
+            assert_eq!(classify_bash_command(c), want, "{c}");
+        }
+    }
+
+    #[test]
+    fn git_output_options_write_files() {
+        assert_class(
+            &[
+                "git diff --output=.git/hooks/pre-commit",
+                "git diff --output .envrc",
+                "git log -1 --format=x --output=.envrc",
+                "git show --outp=out.txt HEAD",
+                "git archive -o out.tar HEAD",
+                "git archive HEAD",
+            ],
+            BashClassification::Write,
+        );
+        assert_class(
+            &["git diff --stat", "git log -1 --format=%H", "git show HEAD"],
+            BashClassification::ReadOnly,
+        );
+    }
+
+    #[test]
+    fn git_options_that_run_programs_execute() {
+        assert_class(
+            &[
+                "git ls-remote --upload-pack=touch origin",
+                "git grep -Ovim foo",
+                "git grep --open-files-in-pager=vim foo",
+            ],
+            BashClassification::Execute,
+        );
+        assert_class(
+            &["git ls-remote origin", "git grep -n foo"],
+            BashClassification::ReadOnly,
+        );
+    }
+
+    #[test]
+    fn git_branch_tag_remote_read_only_only_when_listing() {
+        assert_class(
+            &[
+                "git branch",
+                "git branch -a",
+                "git branch -vv",
+                "git branch --show-current",
+                "git branch --list feat",
+                "git branch -r --contains HEAD",
+                "git branch --sort=-committerdate --format=%(refname)",
+                "git tag",
+                "git tag -l",
+                "git tag --list v1",
+                "git tag -n5",
+                "git tag --points-at HEAD",
+                "git remote",
+                "git remote -v",
+                "git remote show origin",
+                "git remote get-url origin",
+            ],
+            BashClassification::ReadOnly,
+        );
+        assert_class(
+            &[
+                "git branch new-feature",
+                "git branch -d old",
+                "git branch -m a b",
+                "git branch --list -D old",
+                "git branch -u origin/main",
+                "git branch --edit-description",
+                "git tag v9",
+                "git tag -a v9 -m msg",
+                "git tag -d v1",
+                "git remote add x https://example.com/r.git",
+                "git remote set-url origin https://example.com/r.git",
+                "git remote remove origin",
+                "git remote update",
+                "git remote -v add x y",
+            ],
+            BashClassification::Write,
+        );
+    }
+
+    #[test]
+    fn cargo_commands_that_compile_execute() {
+        assert_class(
+            &[
+                "cargo check",
+                "cargo clippy --all-targets",
+                "cargo test",
+                "cargo doc",
+                "cargo rustc",
+                "cargo rustdoc",
+                "cargo build",
+                "cargo run",
+                "cargo bench",
+                "cargo t",
+                "cargo tree",
+                "cargo metadata --format-version 1",
+            ],
+            BashClassification::Execute,
+        );
+        assert_class(
+            &[
+                "cargo metadata --no-deps --format-version 1",
+                "cargo version",
+                "cargo help",
+                "cargo search serde",
+                "cargo locate-project",
+                "cargo verify-project",
+                "cargo fmt --check",
+            ],
+            BashClassification::ReadOnly,
+        );
+        assert_class(
+            &["cargo fmt", "cargo manifest", "cargo read-manifest"],
+            BashClassification::Write,
+        );
+    }
+
+    #[test]
+    fn npm_read_only_forms_are_narrow() {
+        assert_class(
+            &[
+                "npm version",
+                "npm version --json",
+                "npm config list",
+                "npm config ls -l",
+            ],
+            BashClassification::ReadOnly,
+        );
+        assert_class(
+            &[
+                "npm version patch",
+                "npm config set registry https://example.com",
+                "npm config get registry",
+                "npm config delete registry",
+                "npm config edit",
+                "npm config",
+                "npm config list --json",
+            ],
+            BashClassification::Write,
+        );
+        assert_class(
+            &["npx list", "npx ls", "npx cowsay"],
+            BashClassification::Execute,
+        );
+    }
+
+    #[test]
+    fn sed_asks_unless_its_script_only_prints_or_edits_the_stream() {
+        assert_class(
+            &[
+                "sed -n 1,5p file.txt",
+                "sed 's/hello/bye/g' file.txt",
+                "sed -n '/error/p' log.txt",
+                "sed -e 's/a/b/' -e '3d' f",
+                "sed -nE 's,x,y,p' f",
+                "sed '1d' f",
+                "sed -n '/start/,/end/{p}' f",
+                "sed 'y/abc/xyz/' f",
+                "sed -l 5 p f",
+                "sed -- 1p f",
+            ],
+            BashClassification::ReadOnly,
+        );
+        assert_class(
+            &[
+                "sed 'e touch x' f",
+                "sed e f",
+                "sed 's/a/b/e' f",
+                "sed 's/a/b/pe' f",
+                "sed -n '1W out' f",
+                "sed -n 1w out f",
+                "sed 's/a/b/w out' f",
+                "sed -i s/a/b/ f",
+                "sed -ni p f",
+                "sed -I '' s/a/b/ f",
+                "sed --in-place s/a/b/ f",
+                "sed -f script.sed f",
+                "sed --expression=e f",
+                "sed -ne e f",
+                "sed -l 5 e f",
+                "sed --line-length 5 e f",
+                "sed 'r other.txt' f",
+                "sed -e p -e 'e touch x' f",
+                "sed -- 'e touch x' f",
+                "sed -n -- 'e touch x' f",
+                "sed -- s/a/b/w f",
+                "sed -- 's/a/b/w out' f",
+            ],
+            BashClassification::Write,
+        );
+    }
+
+    #[test]
+    fn file_writing_options_of_listing_tools() {
+        assert_class(
+            &[
+                "find . -name x -delete",
+                "find . -fprint out.txt",
+                "find . -fprintf out.txt %p",
+                "find . -fls out.txt",
+                "tree -o out.txt",
+                "uniq in.txt out.txt",
+                "sort -o out.txt in.txt",
+            ],
+            BashClassification::Write,
+        );
+        assert_class(
+            &["sort --compress-program=gzip in.txt"],
+            BashClassification::Execute,
+        );
+        assert_class(
+            &[
+                "find . -name x",
+                "tree -L 2",
+                "uniq -c in.txt",
+                "sort in.txt",
+            ],
+            BashClassification::ReadOnly,
         );
     }
 
@@ -836,14 +1430,6 @@ mod tests {
         );
         assert_eq!(
             classify_bash_command("git commit -m msg"),
-            BashClassification::Write
-        );
-        assert_eq!(
-            classify_bash_command("cargo build"),
-            BashClassification::Write
-        );
-        assert_eq!(
-            classify_bash_command("cargo run"),
             BashClassification::Write
         );
         assert_eq!(
