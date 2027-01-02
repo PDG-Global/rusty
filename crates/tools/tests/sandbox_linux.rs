@@ -152,13 +152,38 @@ fn write_outside_roots_denied() {
 }
 
 #[test]
-fn dev_null_writable_dev_zero_not() {
+fn named_dev_nodes_granted_others_not() {
     let f = fixtures();
-    let ok = f.run(f.plan(NetworkPolicy::Denied), "echo x > /dev/null");
-    assert!(ok.status.success(), "{}", out_text(&ok));
-    // /dev is list-only: only the named device files are granted.
-    let bad = f.run(f.plan(NetworkPolicy::Denied), "echo x > /dev/zero");
-    assert_denied_by_sandbox(&bad, "/dev/zero write");
+    // The named character devices are granted: output sinks and
+    // randomness work in scripts. /dev/full is granted too — writes there
+    // fail with ENOSPC, not with a denial: that is its job.
+    for n in ["/dev/null", "/dev/zero"] {
+        let ok = f.run(f.plan(NetworkPolicy::Denied), format!("echo x > {n}"));
+        assert!(ok.status.success(), "{n}: {}", out_text(&ok));
+    }
+    let full = f.run(f.plan(NetworkPolicy::Denied), "echo x > /dev/full");
+    assert!(!full.status.success(), "{}", out_text(&full));
+    let full_text = out_text(&full).to_lowercase();
+    assert!(full_text.contains("no space left"), "{}", full_text);
+    assert!(!full_text.contains("denied"), "{}", full_text);
+    for n in ["/dev/urandom", "/dev/random"] {
+        let ok = f.run(
+            f.plan(NetworkPolicy::Denied),
+            format!("head -c 8 {n} > /dev/null"),
+        );
+        assert!(ok.status.success(), "{n}: {}", out_text(&ok));
+    }
+    // Everything else under /dev is not granted. The negative is a file
+    // in /dev/shm, which would succeed without the sandbox, so this
+    // cannot pass vacuously.
+    let shm = "/dev/shm/rusty-sandbox-probe-write";
+    let bad = f.run(
+        f.plan(NetworkPolicy::Denied),
+        format!("echo x > {shm}"),
+    );
+    std::fs::remove_file(shm).ok();
+    assert!(!bad.status.success(), "{}", out_text(&bad));
+    assert!(!std::path::Path::new(shm).exists(), "file must not be created");
 }
 
 #[test]
