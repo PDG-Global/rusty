@@ -644,16 +644,12 @@ pub async fn run_setup_wizard() -> Result<bool, RustyError> {
         settings.keyring_entry = Some(preset.entry_name.to_string());
     }
 
-    if let Some(parent) = path.parent() {
-        crate::config::ensure_restricted_dir(parent)
-            .map_err(|e| RustyError::Config(format!("Failed to create config dir: {e}")))?;
-    }
     let json = serde_json::to_string_pretty(&settings)
         .map_err(|e| RustyError::Config(format!("Failed to serialize settings: {e}")))?;
-    std::fs::write(&path, json)
+    // The file may hold API keys in plain text: written owner-only (0600),
+    // even if it already existed with looser permissions.
+    crate::config::atomic_write(&path, json.as_bytes())
         .map_err(|e| RustyError::Config(format!("Failed to write settings: {e}")))?;
-    // The file may hold API keys in plain text.
-    crate::config::set_restrictive_file_permissions(&path);
 
     println!();
     println!("  {} {}", "✓".green(), "Configuration saved!".bold().green());

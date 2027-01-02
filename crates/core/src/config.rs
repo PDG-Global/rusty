@@ -30,42 +30,40 @@ pub fn set_restrictive_file_permissions(path: &Path) {
 #[cfg(not(unix))]
 pub fn set_restrictive_file_permissions(_path: &Path) {}
 
-/// Write content to a file atomically with restrictive permissions at creation time.
-/// On Unix, uses `OpenOptions::mode(0o600)` to avoid TOCTOU between file creation
-/// and permission setting. Creates parent directories via `ensure_restricted_dir`.
+/// Write `content` to `path`, readable and writable only by the owner on
+/// Unix (0600), whether the file is new or already exists with looser
+/// permissions. Existing files are tightened before anything is written, so
+/// new content (which may hold API keys) never sits in a file others can
+/// read. Creates parent directories via `ensure_restricted_dir`.
 pub fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         ensure_restricted_dir(parent)?;
     }
+    write_private(path, content)
+}
+
+fn write_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    // Not truncated on open: the old content is cleared only after the
+    // permissions are tightened.
+    options.create(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .and_then(|mut f| {
-                use std::io::Write;
-                f.write_all(content)
-            })
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
     {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .and_then(|mut f| {
-                use std::io::Write;
-                f.write_all(content)
-            })
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
+    file.set_len(0)?;
+    file.write_all(content)
 }
 
-/// Async version of `atomic_write` using `tokio::fs`.
+/// Async version of `atomic_write`.
 pub async fn atomic_write_async(path: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         let parent = parent.to_path_buf();
@@ -73,35 +71,7 @@ pub async fn atomic_write_async(path: &Path, content: &[u8]) -> std::io::Result<
     }
     let path = path.to_path_buf();
     let content = content.to_vec();
-    tokio::task::spawn_blocking(move || {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)
-                .and_then(|mut f| {
-                    use std::io::Write;
-                    f.write_all(&content)
-                })
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&path)
-                .and_then(|mut f| {
-                    use std::io::Write;
-                    f.write_all(&content)
-                })
-        }
-    })
-    .await?
+    tokio::task::spawn_blocking(move || write_private(&path, &content)).await?
 }
 /// Creates the directory and all missing parents, then sets 0o700 on each
 /// newly-created directory in the chain.
@@ -933,6 +903,31 @@ pub async fn remove_permanent_permission(tool_key: &str) -> anyhow::Result<bool>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_make_an_existing_loose_file_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "old contents that are longer than the new ones").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        atomic_write(&path, b"{}").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        // The async version, as used by Settings::save.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(atomic_write_async(&path, b"{\"a\":1}"))
+            .unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+        // A new file is created owner-only.
+        let fresh = dir.path().join("new.json");
+        atomic_write(&fresh, b"x").unwrap();
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 
     /// Settings from before the model registry: a key for the old default
     /// endpoint, which `migrate()` turns into a "default" entry.
