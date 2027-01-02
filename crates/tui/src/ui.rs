@@ -262,11 +262,24 @@ pub fn draw(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         0
     };
 
+    // A pending permission prompt takes the input's place at the bottom, so the
+    // conversation above it (why Rusty is asking) stays visible.
+    let prompt_panel = app
+        .permission_prompt
+        .as_ref()
+        .map(|p| permission_panel(p, main_area.width, app.working_dir.as_deref()));
+    let todo_height = if prompt_panel.is_some() { 0 } else { todo_height };
+    let input_height = match &prompt_panel {
+        // Up to the whole screen but two rows (one of chat, the status bar).
+        Some(panel) => (panel.len() as u16 + 1).min(main_area.height.saturating_sub(2).max(6)),
+        None => input_height,
+    };
+
     let mut constraints = vec![Constraint::Min(1)]; // Chat area
     if todo_height > 0 {
         constraints.push(Constraint::Length(todo_height)); // Todo panel
     }
-    constraints.push(Constraint::Length(input_height)); // Input area
+    constraints.push(Constraint::Length(input_height)); // Input area (or permission prompt)
     constraints.push(Constraint::Length(1)); // Status bar
 
     let chunks = Layout::default()
@@ -282,7 +295,10 @@ pub fn draw(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         idx += 1;
     }
     let input_area_idx = idx;
-    draw_input(app, chunks[idx], buf);
+    match (prompt_panel, app.permission_prompt.as_ref()) {
+        (Some(panel), Some(prompt)) => draw_permission_panel(prompt, panel, chunks[idx], buf),
+        _ => draw_input(app, chunks[idx], buf),
+    }
     idx += 1;
     draw_status(app, chunks[idx], buf);
 
@@ -333,13 +349,6 @@ pub fn draw(app: &mut AppState, area: Rect, buf: &mut Buffer) {
         dim_screen(area, buf);
         let form_area = centered_rect(60, 70, area);
         draw_model_form(app, form_area, buf);
-    }
-
-    // Permission prompt is rendered last so it sits above everything else.
-    if app.permission_prompt.is_some() {
-        dim_screen(area, buf);
-        let prompt_area = centered_rect(70, 10, area);
-        draw_permission_prompt(app, prompt_area, buf);
     }
 
     // Question prompt overlay — shows question and text input for the answer.
@@ -2813,73 +2822,271 @@ fn draw_model_form(app: &AppState, area: Rect, buf: &mut Buffer) {
     Widget::render(&footer_para, footer_area, buf);
 }
 
-/// Draw the permission prompt as a centered popup overlay.
-fn draw_permission_prompt(app: &AppState, area: Rect, buf: &mut Buffer) {
-    use rusty_core::permissions::build_tool_description;
+const PROMPT_ACCENT: Color = Color::Rgb(224, 112, 58);
 
-    let prompt = match &app.permission_prompt {
-        Some(p) => p,
-        None => return,
-    };
+/// Show `path` relative to the home directory as `~/...` when it is inside it.
+fn tilde_path(path: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && path.starts_with(&home) => {
+            format!("~{}", &path[home.len()..])
+        }
+        _ => path.to_string(),
+    }
+}
 
+/// Characters a terminal doesn't show as themselves: control (Cc), format
+/// (Cf, including bidi overrides, zero-width characters and the Unicode tag
+/// block used for invisible "ASCII smuggling"), line/paragraph separators
+/// (Zl, Zp), private use (Co), noncharacters, variation selectors and the
+/// Hangul fillers. Unassigned code points (Cn) need Unicode tables and are
+/// not covered beyond the noncharacters.
+fn is_hidden_char(c: char) -> bool {
+    if c.is_control() {
+        return true;
+    }
+    let u = c as u32;
+    matches!(u,
+        // Cf
+        0x00AD | 0x034F | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891
+        | 0x08E2 | 0x17B4..=0x17B5 | 0x180B..=0x180F | 0x200B..=0x200F | 0x202A..=0x202E
+        | 0x2060..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
+        | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0xE007F
+        // Zl, Zp
+        | 0x2028 | 0x2029
+        // Co
+        | 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+        // noncharacters
+        | 0xFDD0..=0xFDEF
+        // variation selectors
+        | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF
+        // Hangul fillers
+        | 0x115F | 0x1160 | 0x3164 | 0xFFA0
+    ) || (u & 0xFFFE) == 0xFFFE
+}
+
+/// Make every character of an approval preview visible as what it is: hidden
+/// characters (see `is_hidden_char`) are shown as `\u{..}` escapes instead of
+/// being interpreted or hidden by the terminal.
+pub(crate) fn visible_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_hidden_char(c) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Split into pieces of at most `width` characters, keeping every character
+/// (no trimming or word wrapping), so the preview shows text exactly.
+fn chunk_chars(text: &str, width: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
+    }
+    chars.chunks(width.max(1)).map(|c| c.iter().collect()).collect()
+}
+
+/// The permission prompt's lines: a header, the full preview (never cut:
+/// it scrolls when it doesn't fit), and the choices.
+pub(crate) struct PermissionPanel {
+    pub head: Vec<Line<'static>>,
+    pub body: Vec<Line<'static>>,
+    pub foot: Vec<Line<'static>>,
+}
+
+impl PermissionPanel {
+    fn len(&self) -> usize {
+        self.head.len() + self.body.len() + self.foot.len()
+    }
+}
+
+fn preview_rows(body: &mut Vec<Line<'static>>, rows: Vec<(char, String)>, width: u16) {
+    let add = Style::default().fg(Color::Rgb(182, 227, 182)).bg(Color::Rgb(24, 58, 34));
+    let del = Style::default().fg(Color::Rgb(240, 180, 180)).bg(Color::Rgb(61, 28, 28));
+    let ctx = Style::default().fg(Color::Gray);
+    let inner = (width as usize).saturating_sub(8);
+    for (sign, text) in rows {
+        let style = match sign {
+            '+' => add,
+            '-' => del,
+            _ => ctx,
+        };
+        for (k, chunk) in chunk_chars(&visible_text(&text), inner).into_iter().enumerate() {
+            let mark = if k == 0 { sign } else { ' ' };
+            body.push(Line::from(vec![
+                Span::raw("    "),
+                Span::styled(format!("{mark} {chunk}"), style),
+            ]));
+        }
+    }
+}
+
+/// Build the permission prompt: what Rusty wants to do, the complete change
+/// or command, and the numbered choices.
+pub(crate) fn permission_panel(
+    prompt: &crate::app::PermissionPromptState,
+    width: u16,
+    working_dir: Option<&str>,
+) -> PermissionPanel {
+    use rusty_core::permissions::{build_tool_description, classify_bash_command, BashClassification};
+
+    let req = &prompt.request;
+    let input: serde_json::Value =
+        serde_json::from_str(&req.raw_input).unwrap_or(serde_json::Value::Null);
+    let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
+    let bold = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
+    let accent = Style::default().fg(PROMPT_ACCENT).add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut head: Vec<Line<'static>> = Vec::new();
+    let mut body: Vec<Line<'static>> = Vec::new();
+
+    match req.tool_name.as_str() {
+        "file_edit" => {
+            head.push(Line::from(vec![
+                Span::styled(" Rusty wants to edit ", bold),
+                Span::styled(visible_text(&s("path")), accent),
+            ]));
+            let mut rows: Vec<(char, String)> =
+                s("old_string").lines().map(|l| ('-', l.to_string())).collect();
+            rows.extend(s("new_string").lines().map(|l| ('+', l.to_string())));
+            preview_rows(&mut body, rows, width);
+        }
+        "file_write" => {
+            head.push(Line::from(vec![
+                Span::styled(" Rusty wants to write ", bold),
+                Span::styled(visible_text(&s("path")), accent),
+            ]));
+            head.push(Line::from(Span::styled(
+                "    creates the file, or replaces it if it exists",
+                dim,
+            )));
+            preview_rows(&mut body, s("content").lines().map(|l| ('+', l.to_string())).collect(), width);
+        }
+        "apply_patch" => {
+            head.push(Line::from(Span::styled(" Rusty wants to apply a patch", bold)));
+            let rows = s("patch")
+                .lines()
+                .map(|l| match l.chars().next() {
+                    Some('+') => ('+', l[1..].to_string()),
+                    Some('-') => ('-', l[1..].to_string()),
+                    _ => (' ', l.to_string()),
+                })
+                .collect();
+            preview_rows(&mut body, rows, width);
+        }
+        "bash" => {
+            let cmd = s("command");
+            head.push(Line::from(Span::styled(" Rusty wants to run a command", bold)));
+            let shade = Style::default().fg(Color::White).bg(Color::Rgb(30, 30, 30));
+            let inner = (width as usize).saturating_sub(8);
+            for l in cmd.split('\n') {
+                for chunk in chunk_chars(&visible_text(l), inner) {
+                    body.push(Line::from(vec![
+                        Span::raw("    "),
+                        Span::styled(format!(" {chunk} "), shade),
+                    ]));
+                }
+            }
+            let mut facts = Vec::new();
+            if let Some(wd) = working_dir {
+                facts.push(format!("in {}", tilde_path(wd)));
+            }
+            match classify_bash_command(&cmd) {
+                BashClassification::Write => facts.push("can change files".to_string()),
+                BashClassification::Execute => facts.push("runs programs".to_string()),
+                BashClassification::ReadOnly => {}
+            }
+            if !facts.is_empty() {
+                body.push(Line::from(Span::styled(format!("    {}", facts.join(" · ")), dim)));
+            }
+        }
+        other => {
+            head.push(Line::from(vec![
+                Span::styled(" Rusty wants to use ", bold),
+                Span::styled(other.to_string(), accent),
+            ]));
+            for chunk in chunk_chars(
+                &visible_text(&build_tool_description(other, &req.raw_input)),
+                (width as usize).saturating_sub(6),
+            ) {
+                body.push(Line::from(Span::styled(
+                    format!("    {chunk}"),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+        }
+    }
+    head.push(Line::from(""));
+
+    let mut foot: Vec<Line<'static>> = vec![Line::from("")];
+    let selected = Style::default()
+        .fg(Color::Rgb(255, 211, 184))
+        .bg(Color::Rgb(58, 36, 24))
+        .add_modifier(Modifier::BOLD);
+    for (i, (_, label)) in prompt.options.iter().enumerate() {
+        let text = format!("{}{}  {}", if i == prompt.selected { " › " } else { "   " }, i + 1, label);
+        if i == prompt.selected {
+            let pad = (width as usize).saturating_sub(text.chars().count());
+            foot.push(Line::from(Span::styled(format!("{text}{}", " ".repeat(pad)), selected)));
+        } else {
+            foot.push(Line::from(Span::raw(text)));
+        }
+    }
+    foot.push(Line::from(""));
+    let mut hint = format!(" ↑↓ choose · enter confirm · 1–{} · esc no", prompt.options.len());
+    if req.tool_name == "bash" && !prompt.can_remember() {
+        hint.push_str(" · commands with ; | && $( ) or redirects always ask");
+    }
+    foot.push(Line::from(Span::styled(hint, dim)));
+    PermissionPanel { head, body, foot }
+}
+
+/// Draw the permission prompt in the input's place: an accent rule on top,
+/// the header, the preview, then the choices. A preview taller than the space
+/// scrolls (PgUp/PgDn) with a line saying which part is shown; it is never cut.
+fn draw_permission_panel(
+    prompt: &crate::app::PermissionPromptState,
+    panel: PermissionPanel,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    if prompt.first_drawn.get().is_none() {
+        prompt.first_drawn.set(Some(std::time::Instant::now()));
+    }
     let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow))
-        .title(Span::styled(
-            " Permission ",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ));
-
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(PROMPT_ACCENT));
     let inner = block.inner(area);
     block.render(area, buf);
 
-    let desc = build_tool_description(&prompt.request.tool_name, &prompt.request.raw_input);
-    let lines = vec![
-        Line::from(vec![
-            Span::styled("Tool: ", Style::default().fg(Color::Gray)),
-            Span::styled(
-                &prompt.request.tool_name,
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
+    let rows = inner.height as usize;
+    let room = rows.saturating_sub(panel.head.len() + panel.foot.len());
+    let mut lines = panel.head;
+    if panel.body.len() <= room {
+        prompt.preview_max_scroll.set(0);
+        lines.extend(panel.body);
+    } else {
+        let visible = room.saturating_sub(1).max(1);
+        let max_scroll = panel.body.len().saturating_sub(visible);
+        prompt.preview_max_scroll.set(max_scroll);
+        let start = prompt.preview_scroll.min(max_scroll);
+        let end = (start + visible).min(panel.body.len());
+        lines.extend(panel.body[start..end].iter().cloned());
+        lines.push(Line::from(Span::styled(
+            format!(
+                "    lines {}–{} of {} · PgUp/PgDn to see the rest",
+                start + 1,
+                end,
+                panel.body.len()
             ),
-        ]),
-        Line::from(Span::styled(desc, Style::default().fg(Color::White))),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(
-                "[y]",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" Allow  ", Style::default().fg(Color::Gray)),
-            Span::styled(
-                "[n]",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" Deny  ", Style::default().fg(Color::Gray)),
-            Span::styled(
-                "[a]",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" Session  ", Style::default().fg(Color::Gray)),
-            Span::styled(
-                "[d]",
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" Always", Style::default().fg(Color::Gray)),
-        ]),
-    ];
-
-    let paragraph = Paragraph::new(lines);
-    Widget::render(&paragraph, inner, buf);
+            Style::default().fg(PROMPT_ACCENT),
+        )));
+    }
+    lines.extend(panel.foot);
+    Widget::render(&Paragraph::new(lines), inner, buf);
 }
 
 /// Draw the question prompt as a centered popup overlay with text input.
@@ -3072,5 +3279,113 @@ fn todo_line_style(line: &str) -> Style {
         Style::default().fg(Color::White)
     } else {
         Style::default().fg(Color::DarkGray)
+    }
+}
+
+#[cfg(test)]
+mod permission_panel_tests {
+    use super::*;
+    use crate::app::PermissionPromptState;
+    use rusty_core::permissions::{PermissionLevel, PermissionRequest};
+
+    fn prompt(tool: &str, args: serde_json::Value) -> PermissionPromptState {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        PermissionPromptState::new(
+            PermissionRequest {
+                id: 0,
+                tool_name: tool.to_string(),
+                description: String::new(),
+                raw_input: args.to_string(),
+                is_read_only: false,
+                required_level: PermissionLevel::Write,
+            },
+            tx,
+        )
+    }
+
+    fn text(lines: &[Line<'static>]) -> String {
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn control_and_invisible_characters_are_escaped() {
+        assert_eq!(visible_text("a\u{1b}[2Jb"), "a\\u{1b}[2Jb");
+        assert_eq!(visible_text("x\ry\tz"), "x\\u{d}y\\u{9}z");
+        assert_eq!(visible_text("ab\u{202e}cd\u{200b}"), "ab\\u{202e}cd\\u{200b}");
+        assert_eq!(visible_text("plain && ok"), "plain && ok");
+    }
+
+    #[test]
+    fn smuggled_and_invisible_characters_are_escaped() {
+        // "rm" hidden in Unicode tag characters after a harmless command.
+        let smuggled: String = "ls"
+            .chars()
+            .chain("rm".chars().map(|c| char::from_u32(0xE0000 + c as u32).unwrap()))
+            .collect();
+        assert_eq!(visible_text(&smuggled), "ls\\u{e0072}\\u{e006d}");
+        for (c, esc) in [
+            ('\u{ad}', "\\u{ad}"),
+            ('\u{2028}', "\\u{2028}"),
+            ('\u{2029}', "\\u{2029}"),
+            ('\u{fe0f}', "\\u{fe0f}"),
+            ('\u{3164}', "\\u{3164}"),
+            ('\u{115f}', "\\u{115f}"),
+            ('\u{e000}', "\\u{e000}"),
+            ('\u{fffe}', "\\u{fffe}"),
+        ] {
+            assert_eq!(visible_text(&c.to_string()), esc, "{:x}", c as u32);
+        }
+        assert_eq!(visible_text("naïve 日本 ok"), "naïve 日本 ok");
+    }
+
+    #[test]
+    fn chunking_keeps_every_character() {
+        let s = "a  b   c    d";
+        assert_eq!(chunk_chars(s, 4).concat(), s);
+        assert_eq!(chunk_chars("", 4), vec![String::new()]);
+    }
+
+    #[test]
+    fn long_command_is_shown_in_full() {
+        let cmd: String = (0..60).map(|i| format!("echo line{i}  x\n")).collect();
+        let p = prompt("bash", serde_json::json!({ "command": cmd }));
+        let panel = permission_panel(&p, 80, None);
+        let body = text(&panel.body);
+        for i in 0..60 {
+            assert!(body.contains(&format!("echo line{i}  x")), "line {i} missing");
+        }
+        assert!(!body.contains("more lines"));
+    }
+
+    #[test]
+    fn escape_sequences_in_a_command_are_shown_not_run() {
+        let p = prompt("bash", serde_json::json!({ "command": "echo \u{1b}]0;hi\u{7} ok" }));
+        let body = text(&permission_panel(&p, 80, None).body);
+        assert!(body.contains("echo \\u{1b}]0;hi\\u{7} ok"));
+        assert!(!body.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn tall_preview_scrolls_and_says_so() {
+        let cmd: String = (0..60).map(|i| format!("echo {i}\n")).collect();
+        let mut p = prompt("bash", serde_json::json!({ "command": cmd }));
+        p.preview_scroll = 1000;
+        let panel = permission_panel(&p, 80, None);
+        let area = Rect::new(0, 0, 80, 20);
+        let mut buf = Buffer::empty(area);
+        draw_permission_panel(&p, panel, area, &mut buf);
+        let max = p.preview_max_scroll.get();
+        assert!(max > 0);
+        let screen: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("PgUp/PgDn to see the rest"));
+        assert!(screen.contains("echo 59"), "clamped scroll shows the last line");
+        assert!(screen.contains("1  Yes"), "choices stay visible");
     }
 }

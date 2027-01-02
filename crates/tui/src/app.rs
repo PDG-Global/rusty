@@ -477,6 +477,104 @@ pub enum PermissionChoice {
 pub struct PermissionPromptState {
     pub request: PermissionRequest,
     pub respond: Option<oneshot::Sender<PermissionDecision>>,
+    /// Choices offered, in display order (numbered from 1).
+    pub options: Vec<(PromptChoice, String)>,
+    /// Index into `options` of the highlighted choice.
+    pub selected: usize,
+    /// First preview line shown when the preview is taller than the panel.
+    pub preview_scroll: usize,
+    /// Largest useful `preview_scroll`, recorded by the last draw.
+    pub preview_max_scroll: std::cell::Cell<usize>,
+    /// When the prompt was first drawn. Approving keys are ignored until
+    /// `PROMPT_ARM_DELAY` after this, so keys typed ahead (the next message,
+    /// Enter) can't approve something the user hasn't seen.
+    pub first_drawn: std::cell::Cell<Option<Instant>>,
+}
+
+/// How long after a permission prompt appears before keys can approve it.
+pub const PROMPT_ARM_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// One answer to a permission prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptChoice {
+    Once,
+    Session,
+    Always,
+    Deny,
+}
+
+impl PermissionPromptState {
+    pub fn new(request: PermissionRequest, respond: oneshot::Sender<PermissionDecision>) -> Self {
+        let options = permission_options(&request);
+        Self {
+            request,
+            respond: Some(respond),
+            options,
+            selected: 0,
+            preview_scroll: 0,
+            preview_max_scroll: std::cell::Cell::new(0),
+            first_drawn: std::cell::Cell::new(None),
+        }
+    }
+
+    /// Whether approving keys are accepted at `now`: the prompt has been on
+    /// screen for at least `PROMPT_ARM_DELAY`.
+    pub fn is_armed(&self, now: Instant) -> bool {
+        self.first_drawn
+            .get()
+            .is_some_and(|t| now.duration_since(t) >= PROMPT_ARM_DELAY)
+    }
+
+    /// Whether "session" and "always" can be remembered for this request.
+    /// Bash commands that can't be keyed exactly (compound commands,
+    /// expansions, redirects and so on) always ask.
+    pub fn can_remember(&self) -> bool {
+        self.options.iter().any(|(c, _)| *c == PromptChoice::Session)
+    }
+}
+
+/// What the tool's approvals are remembered as, for the option labels.
+fn remembered_scope(tool_name: &str) -> String {
+    match tool_name {
+        "file_edit" => "file edits".to_string(),
+        "file_write" => "file writes".to_string(),
+        "apply_patch" => "patches".to_string(),
+        other => format!("the {other} tool"),
+    }
+}
+
+/// The choices a permission prompt offers, with labels that say exactly what
+/// each one covers. Session and always keys come from `make_allow_key`: for
+/// bash that is the exact command, and commands it can't key are offered
+/// only yes or no.
+pub fn permission_options(request: &PermissionRequest) -> Vec<(PromptChoice, String)> {
+    let rememberable =
+        rusty_core::permissions::make_allow_key(&request.tool_name, &request.raw_input).is_some();
+    let mut options = vec![(PromptChoice::Once, "Yes".to_string())];
+    if rememberable {
+        if request.tool_name == "bash" {
+            options.push((
+                PromptChoice::Session,
+                "Yes, and don't ask again for this exact command until Rusty quits".to_string(),
+            ));
+            options.push((
+                PromptChoice::Always,
+                "Yes, and always allow exactly this command".to_string(),
+            ));
+        } else {
+            let scope = remembered_scope(&request.tool_name);
+            options.push((
+                PromptChoice::Session,
+                format!("Yes, and don't ask again for {scope} until Rusty quits"),
+            ));
+            options.push((
+                PromptChoice::Always,
+                format!("Yes, and always allow {scope}, in every project"),
+            ));
+        }
+    }
+    options.push((PromptChoice::Deny, "No".to_string()));
+    options
 }
 
 /// State for the question tool prompt — shows a question and waits for user input.
@@ -1368,45 +1466,74 @@ impl AppState {
         }
 
         // If permission prompt is active, handle it exclusively
+        let in_paste = self.paste_mode;
         if let Some(ref mut prompt) = self.permission_prompt {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    if let Some(respond) = prompt.respond.take() {
-                        let _ = respond.send(PermissionDecision::AllowOnce);
-                    }
-                    self.permission_prompt = None;
-                    self.needs_redraw = true;
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') => {
-                    if let Some(respond) = prompt.respond.take() {
-                        let _ = respond.send(PermissionDecision::Deny("User denied".into()));
-                    }
-                    self.permission_prompt = None;
-                    self.needs_redraw = true;
-                }
-                KeyCode::Char('a') | KeyCode::Char('A') => {
-                    if let Some(respond) = prompt.respond.take() {
-                        let _ = respond.send(PermissionDecision::AllowSession);
-                    }
-                    self.permission_prompt = None;
-                    self.needs_redraw = true;
-                }
-                KeyCode::Char('d') | KeyCode::Char('D') => {
-                    if let Some(respond) = prompt.respond.take() {
-                        let _ = respond.send(PermissionDecision::AllowAlways);
-                    }
-                    self.permission_prompt = None;
-                    self.needs_redraw = true;
-                }
-                KeyCode::Esc => {
-                    if let Some(respond) = prompt.respond.take() {
-                        let _ = respond.send(PermissionDecision::Deny("User cancelled".into()));
-                    }
-                    self.permission_prompt = None;
-                    self.needs_redraw = true;
-                }
-                _ => {} // Ignore other keys during prompt
+            // Keys that can approve are ignored until the prompt has been visible
+            // for a moment and while keys arrive as a paste burst. Denying and
+            // scrolling always work.
+            let armed = prompt.is_armed(now) && !in_paste;
+            let approving = matches!(
+                key.code,
+                KeyCode::Enter
+                    | KeyCode::Char('1'..='9')
+                    | KeyCode::Char('y' | 'Y' | 'a' | 'A' | 'd' | 'D')
+            );
+            if approving && !armed {
+                self.needs_redraw = true;
+                return;
             }
+            let count = prompt.options.len();
+            let has = |c: PromptChoice| prompt.options.iter().any(|(o, _)| *o == c);
+            let choice = match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    prompt.selected = (prompt.selected + count - 1) % count;
+                    None
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                    prompt.selected = (prompt.selected + 1) % count;
+                    None
+                }
+                KeyCode::PageUp => {
+                    prompt.preview_scroll = prompt.preview_scroll.saturating_sub(5);
+                    None
+                }
+                KeyCode::PageDown => {
+                    prompt.preview_scroll =
+                        (prompt.preview_scroll + 5).min(prompt.preview_max_scroll.get());
+                    None
+                }
+                KeyCode::Enter => Some(prompt.options[prompt.selected].0),
+                KeyCode::Char(c @ '1'..='9') => {
+                    let i = c as usize - '1' as usize;
+                    prompt.options.get(i).map(|(o, _)| *o)
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => Some(PromptChoice::Once),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(PromptChoice::Deny),
+                KeyCode::Char('a') | KeyCode::Char('A') if has(PromptChoice::Session) => {
+                    Some(PromptChoice::Session)
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') if has(PromptChoice::Always) => {
+                    Some(PromptChoice::Always)
+                }
+                _ => None, // Ignore other keys during prompt
+            };
+            if let Some(choice) = choice {
+                let decision = match choice {
+                    PromptChoice::Once => PermissionDecision::AllowOnce,
+                    PromptChoice::Session => PermissionDecision::AllowSession,
+                    PromptChoice::Always => PermissionDecision::AllowAlways,
+                    PromptChoice::Deny => PermissionDecision::Deny(if key.code == KeyCode::Esc {
+                        "User cancelled".into()
+                    } else {
+                        "User denied".into()
+                    }),
+                };
+                if let Some(respond) = prompt.respond.take() {
+                    let _ = respond.send(decision);
+                }
+                self.permission_prompt = None;
+            }
+            self.needs_redraw = true;
             return;
         }
 
@@ -3056,6 +3183,175 @@ mod tests {
             s.input = "/model foo".to_string();
             s.accept_autocomplete();
             assert_eq!(s.input, "/model foo");
+        }
+    }
+
+    mod permission_prompt {
+        use super::*;
+        use rusty_core::permissions::PermissionLevel;
+
+        fn request(tool: &str, args: &str) -> PermissionRequest {
+            PermissionRequest {
+                id: 0,
+                tool_name: tool.to_string(),
+                description: String::new(),
+                raw_input: args.to_string(),
+                is_read_only: false,
+                required_level: PermissionLevel::Write,
+            }
+        }
+
+        fn state_with_prompt(
+            tool: &str,
+            args: &str,
+        ) -> (AppState, oneshot::Receiver<PermissionDecision>) {
+            let (tx, rx) = oneshot::channel();
+            let mut s = AppState::default();
+            let p = PermissionPromptState::new(request(tool, args), tx);
+            // Shown long enough ago that approving keys are armed.
+            p.first_drawn.set(Some(Instant::now() - std::time::Duration::from_secs(1)));
+            s.permission_prompt = Some(p);
+            (s, rx)
+        }
+
+        /// A deliberate keypress: not part of a paste burst.
+        fn press(s: &mut AppState, code: KeyCode) {
+            s.last_key_time = None;
+            s.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+
+        #[test]
+        fn keys_typed_ahead_cannot_approve() {
+            for code in [KeyCode::Enter, KeyCode::Char('1'), KeyCode::Char('y'), KeyCode::Char('a'), KeyCode::Char('d')] {
+                let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo fmt"}"#);
+                // Just drawn: the same key does nothing...
+                s.permission_prompt.as_ref().unwrap().first_drawn.set(Some(Instant::now()));
+                press(&mut s, code);
+                assert!(rx.try_recv().is_err(), "{code:?} approved too early");
+                assert!(s.permission_prompt.is_some());
+                // ...and acts once the prompt has been visible past the delay.
+                s.permission_prompt
+                    .as_ref()
+                    .unwrap()
+                    .first_drawn
+                    .set(Some(Instant::now() - PROMPT_ARM_DELAY));
+                press(&mut s, code);
+                assert!(rx.try_recv().is_ok(), "{code:?} did not act after the delay");
+            }
+        }
+
+        #[test]
+        fn not_yet_drawn_cannot_approve() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo fmt"}"#);
+            s.permission_prompt.as_ref().unwrap().first_drawn.set(None);
+            press(&mut s, KeyCode::Enter);
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[test]
+        fn deny_and_scroll_work_immediately() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo fmt"}"#);
+            s.permission_prompt.as_ref().unwrap().first_drawn.set(Some(Instant::now()));
+            press(&mut s, KeyCode::Down);
+            assert_eq!(s.permission_prompt.as_ref().unwrap().selected, 1);
+            press(&mut s, KeyCode::Char('n'));
+            assert!(matches!(rx.try_recv().unwrap(), PermissionDecision::Deny(_)));
+        }
+
+        #[test]
+        fn paste_burst_cannot_approve() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo fmt"}"#);
+            // Two keys back to back, as a paste delivers them.
+            s.last_key_time = Some(Instant::now());
+            s.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(rx.try_recv().is_err());
+            assert!(s.permission_prompt.is_some());
+        }
+
+        fn choices(tool: &str, args: &str) -> Vec<PromptChoice> {
+            permission_options(&request(tool, args)).into_iter().map(|(c, _)| c).collect()
+        }
+
+        #[test]
+        fn simple_command_offers_all_four() {
+            use PromptChoice::*;
+            assert_eq!(choices("bash", r#"{"command":"cargo fmt"}"#), vec![Once, Session, Always, Deny]);
+            let opts = permission_options(&request("bash", r#"{"command":"cargo fmt"}"#));
+            assert!(opts[2].1.contains("exactly this command"));
+        }
+
+        #[test]
+        fn compound_command_offers_only_yes_or_no() {
+            use PromptChoice::*;
+            for cmd in ["cargo fmt && cargo test", "ls | sh", "echo $(id)", "FOO=1 make", "bash -c 'x'"] {
+                let args = serde_json::json!({ "command": cmd }).to_string();
+                assert_eq!(choices("bash", &args), vec![Once, Deny], "{cmd}");
+            }
+        }
+
+        #[test]
+        fn file_tools_name_what_is_remembered() {
+            let opts = permission_options(&request("file_edit", r#"{"path":"a.rs"}"#));
+            assert!(opts[1].1.contains("file edits until Rusty quits"));
+            assert!(opts[2].1.contains("file edits, in every project"));
+        }
+
+        #[test]
+        fn arrows_and_enter_pick_the_highlighted_choice() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo fmt"}"#);
+            press(&mut s, KeyCode::Down);
+            press(&mut s, KeyCode::Down);
+            press(&mut s, KeyCode::Up);
+            press(&mut s, KeyCode::Enter);
+            assert_eq!(rx.try_recv().unwrap(), PermissionDecision::AllowSession);
+            assert!(s.permission_prompt.is_none());
+        }
+
+        #[test]
+        fn number_keys_pick_directly() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo fmt"}"#);
+            press(&mut s, KeyCode::Char('3'));
+            assert_eq!(rx.try_recv().unwrap(), PermissionDecision::AllowAlways);
+        }
+
+        #[test]
+        fn out_of_range_number_is_ignored() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"a && b"}"#);
+            press(&mut s, KeyCode::Char('3'));
+            assert!(rx.try_recv().is_err());
+            assert!(s.permission_prompt.is_some());
+        }
+
+        #[test]
+        fn legacy_letter_keys_still_work() {
+            let (mut s, mut rx) = state_with_prompt("file_edit", r#"{"path":"a.rs"}"#);
+            press(&mut s, KeyCode::Char('y'));
+            assert_eq!(rx.try_recv().unwrap(), PermissionDecision::AllowOnce);
+
+            let (mut s, mut rx) = state_with_prompt("file_edit", r#"{"path":"a.rs"}"#);
+            press(&mut s, KeyCode::Char('a'));
+            assert_eq!(rx.try_recv().unwrap(), PermissionDecision::AllowSession);
+
+            let (mut s, mut rx) = state_with_prompt("file_edit", r#"{"path":"a.rs"}"#);
+            press(&mut s, KeyCode::Char('d'));
+            assert_eq!(rx.try_recv().unwrap(), PermissionDecision::AllowAlways);
+
+            let (mut s, mut rx) = state_with_prompt("file_edit", r#"{"path":"a.rs"}"#);
+            press(&mut s, KeyCode::Char('n'));
+            assert!(matches!(rx.try_recv().unwrap(), PermissionDecision::Deny(_)));
+        }
+
+        #[test]
+        fn session_and_always_keys_do_nothing_when_not_offered() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"a && b"}"#);
+            press(&mut s, KeyCode::Char('d'));
+            press(&mut s, KeyCode::Char('a'));
+            assert!(rx.try_recv().is_err());
+            press(&mut s, KeyCode::Esc);
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                PermissionDecision::Deny("User cancelled".into())
+            );
         }
     }
 

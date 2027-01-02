@@ -1776,6 +1776,7 @@ async fn run_tui(
     });
 
     let mut tui_app = rusty_tui::app::AppState::default();
+    tui_app.working_dir = Some(working_dir.display().to_string());
     tui_app.status.model = model.to_string();
     tui_app.status.context_window = config.effective_context_window();
     tui_app.status.thinking_level = config.thinking_level;
@@ -2263,10 +2264,10 @@ async fn tui_main_loop(
                         }
                     },
                     Some(AgentTaskEvent::PermissionRequest(msg)) => {
-                        app.permission_prompt = Some(rusty_tui::app::PermissionPromptState {
-                            request: msg.request,
-                            respond: Some(msg.respond),
-                        });
+                        app.permission_prompt = Some(rusty_tui::app::PermissionPromptState::new(
+                            msg.request,
+                            msg.respond,
+                        ));
                         app.needs_redraw = true;
                     }
                     Some(AgentTaskEvent::QuestionRequest(msg)) => {
