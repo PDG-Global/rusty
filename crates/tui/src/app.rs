@@ -485,7 +485,14 @@ pub struct PermissionPromptState {
     pub preview_scroll: usize,
     /// Largest useful `preview_scroll`, recorded by the last draw.
     pub preview_max_scroll: std::cell::Cell<usize>,
+    /// When the prompt was first drawn. Approving keys are ignored until
+    /// `PROMPT_ARM_DELAY` after this, so keys typed ahead (the next message,
+    /// Enter) can't approve something the user hasn't seen.
+    pub first_drawn: std::cell::Cell<Option<Instant>>,
 }
+
+/// How long after a permission prompt appears before keys can approve it.
+pub const PROMPT_ARM_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// One answer to a permission prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -506,7 +513,16 @@ impl PermissionPromptState {
             selected: 0,
             preview_scroll: 0,
             preview_max_scroll: std::cell::Cell::new(0),
+            first_drawn: std::cell::Cell::new(None),
         }
+    }
+
+    /// Whether approving keys are accepted at `now`: the prompt has been on
+    /// screen for at least `PROMPT_ARM_DELAY`.
+    pub fn is_armed(&self, now: Instant) -> bool {
+        self.first_drawn
+            .get()
+            .is_some_and(|t| now.duration_since(t) >= PROMPT_ARM_DELAY)
     }
 
     /// Whether "session" and "always" can be remembered for this request.
@@ -1450,7 +1466,22 @@ impl AppState {
         }
 
         // If permission prompt is active, handle it exclusively
+        let in_paste = self.paste_mode;
         if let Some(ref mut prompt) = self.permission_prompt {
+            // Keys that can approve are ignored until the prompt has been visible
+            // for a moment and while keys arrive as a paste burst. Denying and
+            // scrolling always work.
+            let armed = prompt.is_armed(now) && !in_paste;
+            let approving = matches!(
+                key.code,
+                KeyCode::Enter
+                    | KeyCode::Char('1'..='9')
+                    | KeyCode::Char('y' | 'Y' | 'a' | 'A' | 'd' | 'D')
+            );
+            if approving && !armed {
+                self.needs_redraw = true;
+                return;
+            }
             let count = prompt.options.len();
             let has = |c: PromptChoice| prompt.options.iter().any(|(o, _)| *o == c);
             let choice = match key.code {
@@ -3176,12 +3207,65 @@ mod tests {
         ) -> (AppState, oneshot::Receiver<PermissionDecision>) {
             let (tx, rx) = oneshot::channel();
             let mut s = AppState::default();
-            s.permission_prompt = Some(PermissionPromptState::new(request(tool, args), tx));
+            let p = PermissionPromptState::new(request(tool, args), tx);
+            // Shown long enough ago that approving keys are armed.
+            p.first_drawn.set(Some(Instant::now() - std::time::Duration::from_secs(1)));
+            s.permission_prompt = Some(p);
             (s, rx)
         }
 
+        /// A deliberate keypress: not part of a paste burst.
         fn press(s: &mut AppState, code: KeyCode) {
+            s.last_key_time = None;
             s.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+
+        #[test]
+        fn keys_typed_ahead_cannot_approve() {
+            for code in [KeyCode::Enter, KeyCode::Char('1'), KeyCode::Char('y'), KeyCode::Char('a'), KeyCode::Char('d')] {
+                let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo fmt"}"#);
+                // Just drawn: the same key does nothing...
+                s.permission_prompt.as_ref().unwrap().first_drawn.set(Some(Instant::now()));
+                press(&mut s, code);
+                assert!(rx.try_recv().is_err(), "{code:?} approved too early");
+                assert!(s.permission_prompt.is_some());
+                // ...and acts once the prompt has been visible past the delay.
+                s.permission_prompt
+                    .as_ref()
+                    .unwrap()
+                    .first_drawn
+                    .set(Some(Instant::now() - PROMPT_ARM_DELAY));
+                press(&mut s, code);
+                assert!(rx.try_recv().is_ok(), "{code:?} did not act after the delay");
+            }
+        }
+
+        #[test]
+        fn not_yet_drawn_cannot_approve() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo fmt"}"#);
+            s.permission_prompt.as_ref().unwrap().first_drawn.set(None);
+            press(&mut s, KeyCode::Enter);
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[test]
+        fn deny_and_scroll_work_immediately() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo fmt"}"#);
+            s.permission_prompt.as_ref().unwrap().first_drawn.set(Some(Instant::now()));
+            press(&mut s, KeyCode::Down);
+            assert_eq!(s.permission_prompt.as_ref().unwrap().selected, 1);
+            press(&mut s, KeyCode::Char('n'));
+            assert!(matches!(rx.try_recv().unwrap(), PermissionDecision::Deny(_)));
+        }
+
+        #[test]
+        fn paste_burst_cannot_approve() {
+            let (mut s, mut rx) = state_with_prompt("bash", r#"{"command":"cargo fmt"}"#);
+            // Two keys back to back, as a paste delivers them.
+            s.last_key_time = Some(Instant::now());
+            s.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(rx.try_recv().is_err());
+            assert!(s.permission_prompt.is_some());
         }
 
         fn choices(tool: &str, args: &str) -> Vec<PromptChoice> {

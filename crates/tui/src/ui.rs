@@ -2834,16 +2834,43 @@ fn tilde_path(path: &str) -> String {
     }
 }
 
-/// Make every character of an approval preview visible as what it is:
-/// control characters (ANSI escapes, carriage returns, tabs...), bidi
-/// overrides and zero-width characters are shown as `\u{..}` escapes instead
-/// of being interpreted by the terminal.
+/// Characters a terminal doesn't show as themselves: control (Cc), format
+/// (Cf, including bidi overrides, zero-width characters and the Unicode tag
+/// block used for invisible "ASCII smuggling"), line/paragraph separators
+/// (Zl, Zp), private use (Co), noncharacters, variation selectors and the
+/// Hangul fillers. Unassigned code points (Cn) need Unicode tables and are
+/// not covered beyond the noncharacters.
+fn is_hidden_char(c: char) -> bool {
+    if c.is_control() {
+        return true;
+    }
+    let u = c as u32;
+    matches!(u,
+        // Cf
+        0x00AD | 0x034F | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891
+        | 0x08E2 | 0x17B4..=0x17B5 | 0x180B..=0x180F | 0x200B..=0x200F | 0x202A..=0x202E
+        | 0x2060..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
+        | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0xE007F
+        // Zl, Zp
+        | 0x2028 | 0x2029
+        // Co
+        | 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+        // noncharacters
+        | 0xFDD0..=0xFDEF
+        // variation selectors
+        | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF
+        // Hangul fillers
+        | 0x115F | 0x1160 | 0x3164 | 0xFFA0
+    ) || (u & 0xFFFE) == 0xFFFE
+}
+
+/// Make every character of an approval preview visible as what it is: hidden
+/// characters (see `is_hidden_char`) are shown as `\u{..}` escapes instead of
+/// being interpreted or hidden by the terminal.
 pub(crate) fn visible_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        let hidden = c.is_control()
-            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
-        if hidden {
+        if is_hidden_char(c) {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
             out.push(c);
@@ -3026,6 +3053,9 @@ fn draw_permission_panel(
     area: Rect,
     buf: &mut Buffer,
 ) {
+    if prompt.first_drawn.get().is_none() {
+        prompt.first_drawn.set(Some(std::time::Instant::now()));
+    }
     let block = Block::default()
         .borders(Borders::TOP)
         .border_style(Style::default().fg(PROMPT_ACCENT));
@@ -3287,6 +3317,29 @@ mod permission_panel_tests {
         assert_eq!(visible_text("x\ry\tz"), "x\\u{d}y\\u{9}z");
         assert_eq!(visible_text("ab\u{202e}cd\u{200b}"), "ab\\u{202e}cd\\u{200b}");
         assert_eq!(visible_text("plain && ok"), "plain && ok");
+    }
+
+    #[test]
+    fn smuggled_and_invisible_characters_are_escaped() {
+        // "rm" hidden in Unicode tag characters after a harmless command.
+        let smuggled: String = "ls"
+            .chars()
+            .chain("rm".chars().map(|c| char::from_u32(0xE0000 + c as u32).unwrap()))
+            .collect();
+        assert_eq!(visible_text(&smuggled), "ls\\u{e0072}\\u{e006d}");
+        for (c, esc) in [
+            ('\u{ad}', "\\u{ad}"),
+            ('\u{2028}', "\\u{2028}"),
+            ('\u{2029}', "\\u{2029}"),
+            ('\u{fe0f}', "\\u{fe0f}"),
+            ('\u{3164}', "\\u{3164}"),
+            ('\u{115f}', "\\u{115f}"),
+            ('\u{e000}', "\\u{e000}"),
+            ('\u{fffe}', "\\u{fffe}"),
+        ] {
+            assert_eq!(visible_text(&c.to_string()), esc, "{:x}", c as u32);
+        }
+        assert_eq!(visible_text("naïve 日本 ok"), "naïve 日本 ok");
     }
 
     #[test]
