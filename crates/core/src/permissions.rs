@@ -616,53 +616,139 @@ pub fn build_tool_description(tool_name: &str, arguments: &str) -> String {
     }
 }
 
-/// Create an allow key for the allowlist. For bash, includes the first command word.
-/// Dangerous commands always include the full command for safety.
-pub fn make_allow_key(tool_name: &str, arguments: &str) -> String {
-    // Commands that should never be broadly allowed — require full command match
-    const DANGEROUS_COMMANDS: &[&str] = &[
-        "rm",
-        "chmod",
-        "chown",
-        "kill",
-        "dd",
-        "mkfs",
-        "fdisk",
-        "mount",
-        "umount",
-        "reboot",
-        "shutdown",
-        "init",
-        "systemctl",
-        "service",
-        "mv",
-        "cp",
-        "sudo",
-        "ssh",
-        "curl",
-        "wget",
-        "tar",
-        "apt",
-        "make",
-    ];
-
-    if tool_name == "bash" {
-        let input: serde_json::Value =
-            serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null);
-        let cmd = input["command"].as_str().unwrap_or("");
-        let first_word = cmd.split_whitespace().next().unwrap_or("");
-        let parts: Vec<&str> = cmd.split_whitespace().collect();
-        if parts.len() >= 2 && matches!(parts[0], "git" | "cargo" | "npm" | "docker" | "pip") {
-            format!("bash:{} {}", parts[0], parts[1])
-        } else if DANGEROUS_COMMANDS.contains(&first_word) {
-            // Include full command for dangerous commands
-            format!("bash:{}", parts.join(" "))
-        } else {
-            format!("bash:{first_word}")
-        }
-    } else {
-        tool_name.to_string()
+/// Whether a bash command is eligible for a saved "always allow" entry.
+///
+/// A saved entry may match only commands whose behaviour is fully determined
+/// by the command string itself. Anything whose effect can change between
+/// approval and a later identical string is never remembered and never
+/// matches a saved entry, so it prompts on every use:
+///
+/// - command separators and grouping (`;`, `|`, `&`, newlines, subshells,
+///   braces) — one approved string would cover several commands;
+/// - redirections and here-docs — the destination and content are file state;
+/// - globs (`*`, `?`, `[`), `~` and `..` path components — expansion
+///   depends on directory contents;
+/// - parameter/command expansion (`$`, backticks) and backslash escapes
+///   outside quotes (inside double quotes a backslash escapes the next
+///   byte, so the pair is consumed and `\$` is a literal);
+/// - unquoted `#` comments and unterminated quotes — parsing ambiguity;
+/// - a leading `VAR=` assignment prefix and interpreter `-c` forms
+///   (`bash -c …`) — these carry setup or code, not data.
+///
+/// Quoted literals stay eligible: `git commit -m "fix #3"` is as
+/// deterministic as `git commit -m fix`.
+fn bash_command_is_rememberable(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if has_assignment_prefix(trimmed) || is_interpreter_c_form(trimmed) {
+        return false;
     }
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            // Inside double quotes a backslash escapes the next byte (bash's
+            // escape set there is `$`, backtick, `"`, `\` and newline;
+            // consuming the pair is a safe over-approximation for the rest).
+            // Without this, `\"` would close the region for the scanner but
+            // not for bash, and a later `'` would hide an active expansion.
+            b'\\' if in_double => {
+                i += 2;
+                continue;
+            }
+            // Expansions are active both unquoted and inside double quotes.
+            b'$' | b'`' if !in_single => return false,
+            // Everything below is literal inside any quotes.
+            b'\\' | b';' | b'|' | b'&' | b'\n' | b'(' | b')' | b'<' | b'>' | b'~' | b'{' | b'}'
+            | b'*' | b'?' | b'[' | b'#'
+                if !in_single && !in_double =>
+            {
+                return false
+            }
+            // A `..` path component (word start or after `/`, ending at `/`
+            // or the word end) traverses directories; `a..b` and rev ranges
+            // like `main..dev` are not components and stay rememberable.
+            b'.' if !in_single && !in_double && bytes.get(i + 1) == Some(&b'.') => {
+                let prev_ok = i == 0 || matches!(bytes[i - 1], b'/' | b' ' | b'\t');
+                let after = bytes.get(i + 2).copied();
+                let next_ok = matches!(after, None | Some(b'/') | Some(b' ') | Some(b'\t'));
+                if prev_ok && next_ok {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    // Unterminated quotes make the parse ambiguous.
+    !(in_single || in_double)
+}
+
+/// True when the command starts with one or more `NAME=` words.
+fn has_assignment_prefix(cmd: &str) -> bool {
+    let s = cmd.trim_start();
+    let bytes = s.as_bytes();
+    let mut j = 0;
+    if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+        j += 1;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        return j < bytes.len() && bytes[j] == b'=';
+    }
+    false
+}
+
+/// True for interpreter `-c` forms such as `bash -c "…"`: the argument is
+/// code, so the string does not determine what runs. Short flag clusters
+/// (`-ec`) count; long options (`--norc`) do not.
+fn is_interpreter_c_form(cmd: &str) -> bool {
+    let mut words = cmd.split_whitespace();
+    let first = words.next().unwrap_or("");
+    let base = first.rsplit('/').next().unwrap_or(first);
+    if !matches!(base, "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish") {
+        return false;
+    }
+    for word in words {
+        if let Some(cluster) = word.strip_prefix('-') {
+            if word.starts_with("--") {
+                continue;
+            }
+            if cluster.contains('c') {
+                return true;
+            }
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// Create an allow key for the allowlist, or `None` when the tool call must
+/// never match a saved entry.
+///
+/// For bash, the key is the exact command string (`bash:cmd:<command>`), so
+/// one approval covers exactly one command form. Commands that
+/// `bash_command_is_rememberable` rejects return `None`: they are neither
+/// saved nor matched. Other tools key on the tool name.
+///
+/// Keys are namespaced (`bash:cmd:`) so entries saved by older versions
+/// (`bash:python3`, `bash:git status`, bare tool names) can never match and
+/// simply prompt again the next time they are used.
+pub fn make_allow_key(tool_name: &str, arguments: &str) -> Option<String> {
+    if tool_name != "bash" {
+        return Some(tool_name.to_string());
+    }
+    let input: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let cmd = input.get("command")?.as_str()?;
+    if !bash_command_is_rememberable(cmd) {
+        return None;
+    }
+    Some(format!("bash:cmd:{cmd}"))
 }
 
 #[cfg(test)]
@@ -871,5 +957,187 @@ mod tests {
         for c in ["ls -la", "cat foo.txt", "git status"] {
             assert_eq!(classify_bash_command(c), BashClassification::ReadOnly);
         }
+    }
+
+    // ── make_allow_key: exact-command entries ─────────────────────────
+
+    fn bash_args(cmd: &str) -> String {
+        serde_json::json!({ "command": cmd }).to_string()
+    }
+
+    #[test]
+    fn allow_key_exact_command() {
+        assert_eq!(
+            make_allow_key("bash", &bash_args("cargo test --release")),
+            Some("bash:cmd:cargo test --release".to_string())
+        );
+        // Same command → same key (auto-runs); different command → different
+        // key (prompts again).
+        assert_eq!(
+            make_allow_key("bash", &bash_args("cargo test --release")),
+            make_allow_key("bash", &bash_args("cargo test --release"))
+        );
+        assert_ne!(
+            make_allow_key("bash", &bash_args("cargo test --release")),
+            make_allow_key("bash", &bash_args("cargo test"))
+        );
+    }
+
+    #[test]
+    fn allow_key_non_bash_tools_key_on_name() {
+        assert_eq!(
+            make_allow_key("file_read", "{}"),
+            Some("file_read".to_string())
+        );
+        assert_eq!(
+            make_allow_key("web_fetch", r#"{"url":"https://example.com"}"#),
+            Some("web_fetch".to_string())
+        );
+    }
+
+    #[test]
+    fn compound_commands_never_match() {
+        // separators, pipes, subshells, command substitution, leading VAR=,
+        // interpreter -c: none may match a saved entry
+        for c in [
+            "cd x && echo hi",
+            "git status; echo hi",
+            "a | sh",
+            "echo $(date)",
+            "echo `date`",
+            "FOO=bar cmd",
+            "A=1 B=2 cmd",
+            "bash -c \"echo hi\"",
+            "sh -c ls",
+            "zsh -c 'pwd'",
+            "bash --noprofile -ec ls",
+            "sleep 1 & ls",
+            "echo a\necho b",
+            "(ls)",
+            "{ ls; }",
+        ] {
+            assert_eq!(
+                make_allow_key("bash", &bash_args(c)),
+                None,
+                "must never match a saved entry: {c}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_saved_command_still_auto_runs() {
+        // control: a plain saved command keeps matching itself
+        let saved = make_allow_key("bash", &bash_args("git status")).unwrap();
+        let allowlist = std::collections::HashSet::from([saved.clone()]);
+        assert!(allowlist.contains(&make_allow_key("bash", &bash_args("git status")).unwrap()));
+        assert_eq!(saved, "bash:cmd:git status");
+    }
+
+    #[test]
+    fn legacy_entries_never_match() {
+        // Entries saved by earlier versions (one-word or two-word keys, bare
+        // names, empty) must no longer match anything.
+        let legacy: std::collections::HashSet<&str> =
+            ["bash:python3", "bash:#", "bash:", "bash:git status", ""]
+                .into_iter()
+                .collect();
+        for c in ["python3", "# foo", "", "git status", "git"] {
+            if let Some(key) = make_allow_key("bash", &bash_args(c)) {
+                assert!(
+                    !legacy.contains(key.as_str()),
+                    "legacy entry matched: {c} → {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_literals_stay_rememberable() {
+        // Quoted metacharacters are data, not syntax.
+        for c in [
+            "git commit -m \"fix #3\"",
+            "echo \"a && b\"",
+            "echo 'x; y'",
+            "grep 'a*b' file",
+            "echo \"a > b\"",
+            "echo '$(date)'",
+            "make CC=clang",
+            "git diff main..dev",
+        ] {
+            assert!(
+                make_allow_key("bash", &bash_args(c)).is_some(),
+                "should be rememberable: {c}"
+            );
+        }
+    }
+
+    #[test]
+    fn expansions_globs_and_escapes_never_match() {
+        for c in [
+            "echo $HOME",
+            "echo \"a $ b\"",
+            "echo \"$(date)\"",
+            "cat *.txt",
+            "cat s*",
+            "ls ../x",
+            "ls ~",
+            "cat a\\b",
+            "ls # comment",
+            "echo \"unterminated",
+        ] {
+            assert_eq!(
+                make_allow_key("bash", &bash_args(c)),
+                None,
+                "must never match a saved entry: {c}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_arguments_never_match() {
+        assert_eq!(make_allow_key("bash", "not json"), None);
+        assert_eq!(make_allow_key("bash", "{}"), None);
+    }
+
+    #[test]
+    fn escaped_quote_cannot_hide_expansion_in_double_quotes() {
+        // Inside double quotes bash lets `\"` escape a quote (the region
+        // stays open); a scanner that closes there lets a following `'`
+        // swallow an ACTIVE expansion in a spurious single-quote region,
+        // with a balanced tail re-syncing the end state. The witness
+        // family must never match a saved entry.
+        for c in [
+            "echo \"a\\\"'$HOME'x\" \"\"",
+            "echo \"a\\\"'`date`'x\" \"\"",
+            "echo \"a\\\"'$(id -un)'x\" \"\"",
+            "rm -rf \"a\\\"'$HOME'x\" \"\"",
+            "rm -rf \"a\\\"'$HOME'x\" ''",
+            "echo \"x\\\"$HOME\"",
+        ] {
+            assert_eq!(
+                make_allow_key("bash", &bash_args(c)),
+                None,
+                "must never match a saved entry: {c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_literals_in_double_quotes_stay_rememberable() {
+        // `\$`, `\"` inside double quotes are literal — deterministic.
+        for c in ["echo \"a\\$b\"", "echo \"say \\\"hi\\\"\""] {
+            assert!(
+                make_allow_key("bash", &bash_args(c)).is_some(),
+                "should be rememberable: {c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unquoted_backslash_stays_rejected() {
+        // The `'\''` quoting pattern carries an unquoted backslash; it is
+        // deterministic but kept out of the saved keyspace by the
+        // escape rule (conservative direction).
+        assert_eq!(make_allow_key("bash", &bash_args("echo 'it'\\''s'")), None);
     }
 }

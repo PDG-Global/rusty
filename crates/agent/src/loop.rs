@@ -1308,14 +1308,27 @@ impl Agent {
                     );
                     match &decision {
                         PermissionDecision::AllowSession => {
-                            let key = make_allow_key(&tc.name, &tc.arguments);
-                            self.session_allowlist.insert(key);
+                            if let Some(key) = make_allow_key(&tc.name, &tc.arguments) {
+                                self.session_allowlist.insert(key);
+                            }
                         }
                         PermissionDecision::AllowAlways => {
-                            let key = make_allow_key(&tc.name, &tc.arguments);
-                            self.session_allowlist.insert(key.clone());
-                            if let Err(e) = rusty_core::config::add_permanent_permission(&key).await {
-                                warn!("Failed to save permanent permission: {e}");
+                            // Commands that are never remembered (see
+                            // make_allow_key) treat "always" as "once": nothing
+                            // is saved, so they prompt again next time.
+                            if let Some(key) = make_allow_key(&tc.name, &tc.arguments) {
+                                self.session_allowlist.insert(key.clone());
+                                if let Err(e) =
+                                    rusty_core::config::add_permanent_permission(&key).await
+                                {
+                                    warn!("Failed to save permanent permission: {e}");
+                                }
+                            } else {
+                                debug!(
+                                    "Tool {} is not eligible for saved allow entries; \
+                                     'always allow' acts as 'allow once'",
+                                    tc.name
+                                );
                             }
                         }
                         _ => {}
@@ -1865,14 +1878,17 @@ impl Agent {
         }
 
         // 5. Check permanent allowlist
-        let key = make_allow_key(tool_name, arguments);
-        if self.permanent_allowlist.contains(&key) {
-            return PermissionDecision::AllowOnce;
-        }
-
         // 6. Check session allowlist
-        if self.session_allowlist.contains(&key) {
-            return PermissionDecision::AllowOnce;
+        // Saved entries match only exact, state-independent commands
+        // (make_allow_key returns None for anything else, which falls
+        // through to the prompt below).
+        if let Some(key) = make_allow_key(tool_name, arguments) {
+            if self.permanent_allowlist.contains(&key) {
+                return PermissionDecision::AllowOnce;
+            }
+            if self.session_allowlist.contains(&key) {
+                return PermissionDecision::AllowOnce;
+            }
         }
 
         // 7. Interactive prompt via callback
