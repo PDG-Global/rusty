@@ -41,7 +41,7 @@ RUSTY_API_KEY=YOUR_KEY rusty --preset kimi-global
 rusty --preset ollama
 ```
 
-If a preset points at a server you have no saved key for, Rusty stops before sending anything and asks for `--api-key` or `RUSTY_API_KEY`. Prefer `RUSTY_API_KEY` or the setup wizard over `--api-key`: a key on the command line ends up in your shell history and the process list.
+If a preset points at a server you have no saved key for, Rusty stops before sending anything and asks for `--api-key` or `RUSTY_API_KEY`. A server on this machine (`localhost`, `127.0.0.1` or `::1`), such as Ollama, is the exception: Rusty sends the request with no key. Prefer `RUSTY_API_KEY` or the setup wizard over `--api-key`: a key on the command line ends up in your shell history and the process list.
 
 ## Custom Endpoints
 
@@ -54,7 +54,11 @@ RUSTY_API_KEY=YOUR_KEY rusty --api-base https://llm.example.com/v1 --model your-
 Any OpenAI-compatible API endpoint works, including local servers such as Ollama, vLLM and llama.cpp:
 
 ```bash
-rusty --api-base http://local-llm:8000/v1 --model qwen3-coder
+# On this machine: no key needed
+rusty --api-base http://localhost:8000/v1 --model qwen3-coder
+
+# Elsewhere on your network: set a key (any value, if the server doesn't check)
+RUSTY_API_KEY=YOUR_KEY rusty --api-base http://local-llm:8000/v1 --model qwen3-coder
 ```
 
 To keep a custom endpoint, add it as a model entry in the setup wizard (choose "Custom (OpenAI-compatible)") or in `/settings`.

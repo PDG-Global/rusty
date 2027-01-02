@@ -42,7 +42,7 @@ The API key is chosen for that endpoint, in this order:
 
     The active entry's key while requests still go to that entry's server, otherwise the key of a saved entry on the same server. A key is saved for one entry, whether it's in the settings file or the OS keyring, and never goes to another entry.
 
-Keys and an entry's custom headers stay with the server they were saved for. "Same server" means the same scheme, host and port. If `--api-base` or `--preset` points somewhere no key is saved for, Rusty stops before sending anything and asks for `--api-key` or `RUSTY_API_KEY`.
+Keys and an entry's custom headers stay with the server they were saved for. "Same server" means the same scheme, host and port. If `--api-base` or `--preset` points somewhere no key is saved for, Rusty stops before sending anything and asks for `--api-key` or `RUSTY_API_KEY`. The exception is a server on this machine (`localhost`, `127.0.0.1` or `::1`), such as Ollama: with no key for it, Rusty sends the request with no key at all.
 
 ## Credential Store Options
 

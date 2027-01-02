@@ -41,7 +41,7 @@ RUSTY_API_KEY=YOUR_KEY rusty --preset kimi-global
 rusty --preset ollama
 ```
 
-如果预设指向一个你没有保存密钥的服务器，Rusty 会在发送任何内容之前停下，并要求提供 `--api-key` 或 `RUSTY_API_KEY`。建议使用 `RUSTY_API_KEY` 或设置向导，而不是 `--api-key`：写在命令行上的密钥会留在 shell 历史和进程列表中。
+如果预设指向一个你没有保存密钥的服务器，Rusty 会在发送任何内容之前停下，并要求提供 `--api-key` 或 `RUSTY_API_KEY`。本机上的服务器（`localhost`、`127.0.0.1` 或 `::1`，例如 Ollama）除外：Rusty 会不带密钥发送请求。建议使用 `RUSTY_API_KEY` 或设置向导，而不是 `--api-key`：写在命令行上的密钥会留在 shell 历史和进程列表中。
 
 ## 自定义端点
 
@@ -54,7 +54,11 @@ RUSTY_API_KEY=YOUR_KEY rusty --api-base https://llm.example.com/v1 --model your-
 任何兼容 OpenAI 的 API 端点都可使用，包括 Ollama、vLLM、llama.cpp 等本地服务器：
 
 ```bash
-rusty --api-base http://local-llm:8000/v1 --model qwen3-coder
+# 本机：无需密钥
+rusty --api-base http://localhost:8000/v1 --model qwen3-coder
+
+# 局域网中的其他机器：需要设置密钥（如果服务器不校验，任意值即可）
+RUSTY_API_KEY=YOUR_KEY rusty --api-base http://local-llm:8000/v1 --model qwen3-coder
 ```
 
 要长期使用自定义端点，可在设置向导中（选择「Custom (OpenAI-compatible)」）或在 `/settings` 中把它添加为模型条目。
