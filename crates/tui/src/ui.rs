@@ -216,6 +216,9 @@ fn dim_screen(area: Rect, buf: &mut Buffer) {
     let dim_style = Style::default().fg(Color::Gray).bg(Color::Black);
     for y in area.y..area.y + area.height {
         for x in area.x..area.x + area.width {
+            // reset() first: set_style only adds modifiers, so bold or
+            // underline from what's underneath would show through.
+            buf[(x, y)].reset();
             buf[(x, y)].set_char(' ').set_style(dim_style);
         }
     }
@@ -355,8 +358,7 @@ pub fn draw(app: &mut AppState, area: Rect, buf: &mut Buffer) {
     // Overlay model form if active (separate from settings overlay)
     if app.model_form.is_some() {
         dim_screen(area, buf);
-        let form_area = centered_rect(60, 70, area);
-        draw_model_form(app, form_area, buf);
+        draw_model_form(app, area, buf);
     }
 
     // Question prompt overlay — shows question and text input for the answer.
@@ -2501,295 +2503,346 @@ fn truncate_to_width(s: &str, max_width: usize) -> String {
     result
 }
 
-fn draw_settings(app: &AppState, area: Rect, buf: &mut Buffer) {
-    let settings = match &app.settings_overlay {
-        Some(s) => s,
-        None => return,
-    };
+/// Highlight for the row under the cursor in lists and menus.
+fn selected_row_style() -> Style {
+    Style::default()
+        .fg(Color::Rgb(255, 211, 184))
+        .bg(Color::Rgb(58, 36, 24))
+        .add_modifier(Modifier::BOLD)
+}
 
-    let popup = centered_rect(80, area.height * 75 / 100, area);
+/// Lines a panel can show between its border, hint and the screen edge.
+fn panel_body_rows(area: Rect) -> usize {
+    // Two border rows, a blank line and the hint.
+    (area.height as usize).saturating_sub(4)
+}
 
+/// Width for a panel that would like `want` columns.
+fn panel_width(area: Rect, want: u16) -> u16 {
+    want.min(area.width.saturating_sub(4)).max(area.width.min(24))
+}
+
+/// Keep `focus` in view when `lines` is taller than `rows`.
+fn window_lines(lines: Vec<Line<'static>>, focus: usize, rows: usize) -> Vec<Line<'static>> {
+    if lines.len() <= rows {
+        return lines;
+    }
+    let first = (focus + 1).saturating_sub(rows).min(lines.len() - rows);
+    lines.into_iter().skip(first).take(rows).collect()
+}
+
+/// A popup in the current style: a rounded accent border with the title in
+/// it, the body fitted to its height, then a muted hint line. Body lines are
+/// cut to the panel; a line styled as selected is padded to the full width.
+fn draw_panel(
+    area: Rect,
+    buf: &mut Buffer,
+    title: &str,
+    width: u16,
+    body: Vec<Line<'static>>,
+    hint: &str,
+) {
+    let height = (body.len() as u16 + 4).min(area.height);
+    let width = width.min(area.width);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    for y in popup.y..popup.y + popup.height {
+        for x in popup.x..popup.x + popup.width {
+            buf[(x, y)].reset();
+        }
+    }
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(" Settings ");
-
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        ));
     let inner = block.inner(popup);
     block.render(popup, buf);
-
-    if inner.height < 3 || inner.width < 10 {
+    if inner.width < 4 || inner.height == 0 {
         return;
     }
+    let x = inner.x + 1;
+    let cols = (inner.width - 2) as usize;
+    let sel = selected_row_style();
+    let body_rows = inner.height.saturating_sub(2) as usize;
+    for (k, line) in body.into_iter().take(body_rows).enumerate() {
+        let is_sel = line.style == sel;
+        let mut spans = fit_spans(line.spans, cols);
+        if is_sel {
+            let used: usize = spans.iter().map(|s| str_cols(&s.content)).sum();
+            spans.push(Span::styled(" ".repeat(cols.saturating_sub(used)), sel));
+            // The highlight reaches the border on both sides.
+            buf[(inner.x, inner.y + k as u16)].set_style(sel);
+            buf[(inner.x + inner.width - 1, inner.y + k as u16)].set_style(sel);
+        }
+        buf.set_line(x, inner.y + k as u16, &Line::from(spans), cols as u16);
+    }
+    buf.set_line(
+        x,
+        inner.y + inner.height - 1,
+        &Line::from(fit_spans(vec![Span::styled(hint.to_string(), Style::default().fg(MUTED))], cols)),
+        cols as u16,
+    );
+}
 
-    let mut lines: Vec<Line> = Vec::new();
-
-    // Tab bar
-    let models_style = if settings.active_tab == crate::app::SettingsTab::Models {
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::Gray)
+/// "Models   General", the open tab in the accent colour.
+fn settings_tab_line(active: crate::app::SettingsTab) -> Line<'static> {
+    use crate::app::SettingsTab;
+    let tab = |name: &'static str, on: bool| {
+        if on {
+            Span::styled(
+                name,
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            )
+        } else {
+            Span::styled(name, Style::default().fg(MUTED))
+        }
     };
-    let general_style = if settings.active_tab == crate::app::SettingsTab::General {
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::Gray)
-    };
-    lines.push(Line::from(vec![
-        Span::styled(" Models ", models_style),
-        Span::raw("  "),
-        Span::styled(" General ", general_style),
-    ]));
-    lines.push(Line::from(Span::styled(
-        "\u{2500}".repeat(inner.width as usize),
-        Style::default().fg(Color::DarkGray),
-    )));
+    Line::from(vec![
+        tab("Models", active == SettingsTab::Models),
+        Span::raw("   "),
+        tab("General", active == SettingsTab::General),
+    ])
+}
 
-    let content_height = (inner.height as usize).saturating_sub(lines.len() + 1);
+/// How an entry's API format reads in words.
+fn api_format_words(provider: rusty_core::ProviderType) -> &'static str {
+    match provider {
+        rusty_core::ProviderType::OpenAI => "OpenAI-compatible",
+        rusty_core::ProviderType::Anthropic => "Anthropic",
+    }
+}
+
+/// The details under the model list for the entry under the cursor.
+fn model_detail_lines(
+    entry: &crate::model_registry::ModelEntry,
+    key_saved: bool,
+) -> Vec<Line<'static>> {
+    use crate::model_registry::{format_tokens, host_of};
+    let dim = Style::default().fg(MUTED);
+    let text = Style::default().fg(Color::White);
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!("{} API at ", api_format_words(entry.provider)), dim),
+        Span::styled(visible_text(host_of(&entry.api_base)), text),
+        Span::styled(" · ", dim),
+        if key_saved {
+            Span::styled("key saved", Style::default().fg(OK_GREEN))
+        } else {
+            Span::styled("no key saved", dim)
+        },
+    ])];
+    let mut facts: Vec<Span<'static>> = Vec::new();
+    let mut fact = |label: &str, value: String| {
+        if !facts.is_empty() {
+            facts.push(Span::styled(" · ", dim));
+        }
+        facts.push(Span::styled(label.to_string(), dim));
+        facts.push(Span::styled(value, text));
+    };
+    if let Some(ctx) = entry.context_window.filter(|c| *c > 0) {
+        fact("Context ", format_tokens(ctx));
+    }
+    if entry.max_tokens > 0 {
+        fact("replies up to ", format_tokens(entry.max_tokens));
+    }
+    if let Some(t) = entry.thinking_budget.filter(|t| *t > 0) {
+        fact("thinking ", format_tokens(t));
+    }
+    if let Some(fast) = entry.fast_model.as_deref().filter(|f| !f.is_empty()) {
+        fact("fast model ", visible_text(fast));
+    }
+    if !facts.is_empty() {
+        lines.push(Line::from(facts));
+    }
+    let others: Vec<String> = entry
+        .available_models
+        .iter()
+        .filter(|m| **m != entry.model && Some(m.as_str()) != entry.fast_model.as_deref())
+        .map(|m| visible_text(m))
+        .collect();
+    if !others.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("Also offers ", dim),
+            Span::styled(others.join(", "), text),
+        ]));
+    }
+    lines
+}
+
+fn draw_settings(app: &AppState, area: Rect, buf: &mut Buffer) {
+    use crate::app::{DisplayRow, GeneralRow, SettingsTab};
+    let Some(settings) = &app.settings_overlay else {
+        return;
+    };
+    let width = panel_width(area, 88);
+    let dim = Style::default().fg(MUTED);
+    let sel = selected_row_style();
+    let mut body = vec![settings_tab_line(settings.active_tab), Line::from("")];
 
     match settings.active_tab {
-        crate::app::SettingsTab::Models => {
-            let display_rows = settings.display_rows();
-            let start = settings.scroll.min(display_rows.len().saturating_sub(1));
-            let end = (start + content_height).min(display_rows.len());
+        SettingsTab::Models => {
+            let mut tail: Vec<Line<'static>> = Vec::new();
+            if let Some(entry) = settings.selected_model() {
+                tail.push(Line::from(""));
+                tail.push(Line::from(Span::styled(
+                    "─".repeat(width.saturating_sub(4) as usize),
+                    Style::default().fg(FAINT),
+                )));
+                tail.extend(model_detail_lines(entry, settings.key_saved(&entry.name)));
+            }
+            if let Some(name) = &settings.confirm_delete {
+                tail.push(Line::from(""));
+                tail.push(Line::from(vec![
+                    Span::styled(
+                        format!("Delete {}? ", visible_text(name)),
+                        Style::default().fg(ERR_RED).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("y to delete · any other key keeps it", dim),
+                ]));
+            } else if let Some(notice) = &settings.notice {
+                tail.push(Line::from(""));
+                tail.push(Line::from(Span::styled(visible_text(notice), dim)));
+            }
 
-            for row in &display_rows[start..end] {
+            let rows = settings.display_rows();
+            let model_w = settings
+                .models
+                .iter()
+                .map(|m| str_cols(&visible_text(&m.model)))
+                .max()
+                .unwrap_or(0)
+                .min(32);
+            let mut list: Vec<Line<'static>> = Vec::new();
+            let mut focus = 0;
+            for row in &rows {
                 match row {
-                    crate::app::DisplayRow::GroupHeader { name, count } => {
-                        lines.push(Line::from(vec![
-                            Span::styled(
-                                format!("  {name}"),
-                                Style::default()
-                                    .fg(Color::Cyan)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                format!(" ({count})"),
-                                Style::default().fg(Color::DarkGray),
-                            ),
-                        ]));
+                    DisplayRow::GroupHeader { name, .. } => {
+                        if !list.is_empty() {
+                            list.push(Line::from(""));
+                        }
+                        let name = if name.is_empty() { "Other" } else { name.as_str() };
+                        list.push(Line::from(Span::styled(
+                            visible_text(name),
+                            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                        )));
                     }
-                    crate::app::DisplayRow::ModelEntry(idx) => {
+                    DisplayRow::ModelEntry(idx) => {
                         let entry = &settings.models[*idx];
-                        let is_selected = *idx == settings.selected;
-                        let is_active = entry.name == settings.active_model_name;
-                        let is_expanded = settings.expanded == Some(*idx);
-                        let cursor = if is_selected { ">" } else { " " };
-                        let active_marker = if is_active { "\u{25CF}" } else { " " };
-
-                        let row_style = if is_selected {
-                            Style::default().fg(Color::Black).bg(Color::Cyan)
-                        } else {
-                            Style::default()
-                        };
-
-                        let marker_style = if is_selected {
-                            row_style
-                        } else if is_active {
-                            Style::default()
-                                .fg(Color::Green)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(Color::DarkGray)
-                        };
-
-                        let model_style = if is_selected {
-                            row_style
-                        } else if is_active {
-                            Style::default()
-                                .fg(Color::White)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(Color::White)
-                        };
-
-                        let secondary_style = if is_selected {
-                            row_style
-                        } else {
-                            Style::default().fg(Color::DarkGray)
-                        };
-
-                        let expand_indicator = if is_expanded { "\u{25BC} " } else { "\u{25B6} " };
+                        let is_sel = *idx == settings.selected;
+                        let in_use = entry.name == settings.active_model_name;
+                        let model = visible_text(&entry.model);
+                        let pad = " ".repeat(model_w.saturating_sub(str_cols(&model)));
                         let host = crate::model_registry::host_of(&entry.api_base);
-
-                        lines.push(Line::from(vec![
-                            Span::styled(format!(" {cursor} "), row_style),
-                            Span::styled(format!("{active_marker} "), marker_style),
-                            Span::styled(expand_indicator.to_string(), secondary_style),
-                            // Primary text: model id (the meaningful name).
-                            Span::styled(entry.model.clone(), model_style),
-                            Span::styled("  ", row_style),
-                            // Secondary: user label + host (dim disambiguator).
+                        let base = if is_sel { sel } else { Style::default() };
+                        let mut spans = vec![
+                            Span::styled(if is_sel { "› " } else { "  " }, base.fg(ACCENT)),
                             Span::styled(
-                                format!("{} \u{00B7} {}", entry.name, host),
-                                secondary_style,
+                                if in_use { "● " } else { "  " },
+                                base.fg(OK_GREEN),
                             ),
-                        ]));
+                            Span::styled(format!("{model}{pad}   "), base.fg(Color::White)),
+                            Span::styled(
+                                format!("{} · {}", visible_text(&entry.name), visible_text(host)),
+                                if is_sel { base } else { dim },
+                            ),
+                        ];
+                        if in_use {
+                            spans.push(Span::styled("   in use", base.fg(OK_GREEN)));
+                        }
+                        if is_sel {
+                            focus = list.len();
+                        }
+                        let line = Line::from(spans);
+                        list.push(if is_sel { line.style(sel) } else { line });
                     }
-                    crate::app::DisplayRow::ExpandedModel {
-                        parent: _,
-                        model,
-                        is_active,
-                    } => {
-                        let sub_marker = if *is_active { "\u{25CF}" } else { " " };
-                        let sub_style = if *is_active {
-                            Style::default()
-                                .fg(Color::Green)
-                                .add_modifier(Modifier::BOLD)
+                    DisplayRow::ExpandedModel { parent, model, is_active } => {
+                        let entry = &settings.models[*parent];
+                        let role = if *is_active {
+                            "  main"
+                        } else if entry.fast_model.as_deref() == Some(model.as_str()) {
+                            "  fast"
                         } else {
-                            Style::default().fg(Color::DarkGray)
+                            ""
                         };
-                        lines.push(Line::from(vec![
-                            Span::raw("        "),
-                            Span::styled(format!("{sub_marker} "), sub_style),
-                            Span::styled(model.clone(), sub_style),
+                        let sub_w = entry
+                            .available_models
+                            .iter()
+                            .map(|m| str_cols(&visible_text(m)))
+                            .max()
+                            .unwrap_or(0);
+                        let shown = visible_text(model);
+                        let pad = " ".repeat(sub_w.saturating_sub(str_cols(&shown)));
+                        list.push(Line::from(vec![
+                            Span::raw("      "),
+                            Span::styled(format!("{shown}{pad}"), dim),
+                            Span::styled(role, Style::default().fg(FAINT)),
                         ]));
                     }
                 }
             }
-
-            // Selected-model detail strip (always visible while on Models tab).
-            if let Some(entry) = settings.selected_model() {
-                let host = crate::model_registry::host_of(&entry.api_base);
-                let ctx = entry
-                    .context_window
-                    .map(crate::model_registry::format_tokens)
-                    .unwrap_or_else(|| "-".to_string());
-                let max = crate::model_registry::format_tokens(entry.max_tokens);
-                let thinking = entry
-                    .thinking_budget
-                    .map(crate::model_registry::format_tokens)
-                    .unwrap_or_else(|| "-".to_string());
-
-                lines.push(Line::from(Span::styled(
-                    "\u{2500}".repeat(inner.width as usize),
-                    Style::default().fg(Color::DarkGray),
-                )));
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!(" {} ", entry.provider),
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("  "),
-                    Span::styled(entry.model.clone(), Style::default().fg(Color::White)),
-                    Span::raw("  "),
-                    Span::styled(host.to_string(), Style::default().fg(Color::Gray)),
-                ]));
-                lines.push(Line::from(vec![
-                    Span::raw("    "),
-                    Span::styled("ctx ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(ctx, Style::default().fg(Color::White)),
-                    Span::raw("   "),
-                    Span::styled("max ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(max, Style::default().fg(Color::White)),
-                    Span::raw("   "),
-                    Span::styled("think ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(thinking, Style::default().fg(Color::White)),
-                ]));
+            if list.is_empty() {
+                list.push(Line::from(Span::styled("No models saved yet · press a to add one", dim)));
             }
+            let room = panel_body_rows(area).saturating_sub(body.len() + tail.len()).max(3);
+            let total = list.len();
+            body.extend(window_lines(list, focus, room));
+            body.extend(tail);
+            let mut hint = String::from(
+                "enter use · space models · a add · e edit · d delete · tab general · esc close",
+            );
+            if total > room {
+                hint.push_str(" · more above and below");
+            }
+            draw_panel(area, buf, "Settings", width, body, &hint);
         }
-        crate::app::SettingsTab::General => {
-            lines.push(Line::from(""));
-
-            let general_rows = [
-                (
-                    "Thinking level",
-                    crate::model_registry::thinking_level_label(settings.general_thinking_level),
-                ),
-                (
-                    "Permission mode",
-                    crate::app::permission_mode_label(settings.general_permission_mode),
-                ),
-            ];
-
-            for (i, (label, value)) in general_rows.iter().enumerate() {
-                let is_selected = i == settings.general_selected;
-                let cursor = if is_selected { ">" } else { " " };
-                let style = if is_selected {
-                    Style::default().fg(Color::Black).bg(Color::Cyan)
-                } else {
-                    Style::default().fg(Color::White)
+        SettingsTab::General => {
+            for (i, row) in GeneralRow::ALL.iter().enumerate() {
+                let is_sel = i == settings.general_selected;
+                let (label, value, about) = match row {
+                    GeneralRow::ThinkingLevel => (
+                        "Thinking level",
+                        crate::model_registry::thinking_level_label(settings.general_thinking_level)
+                            .to_string(),
+                        "How long the model may think before it answers · kept for next time",
+                    ),
+                    GeneralRow::PermissionMode => (
+                        "Approvals",
+                        format!(
+                            "{} · {}",
+                            crate::app::permission_mode_label(settings.general_permission_mode),
+                            crate::app::permission_mode_description(settings.general_permission_mode)
+                        ),
+                        "What Rusty may do without asking · this session only",
+                    ),
                 };
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" {cursor} "), style),
-                    Span::styled(format!("{:<24}", *label), style),
-                    Span::styled(
-                        value.to_string(),
-                        if is_selected {
-                            style
-                        } else {
-                            Style::default().fg(Color::Green)
-                        },
-                    ),
-                ]));
+                let base = if is_sel { sel } else { Style::default() };
+                let line = Line::from(vec![
+                    Span::styled(if is_sel { "› " } else { "  " }, base.fg(ACCENT)),
+                    Span::styled(format!("{label:<18}"), base.fg(Color::White)),
+                    Span::styled(value, if is_sel { base } else { Style::default().fg(OK_GREEN) }),
+                ]);
+                body.push(if is_sel { line.style(sel) } else { line });
+                if is_sel {
+                    body.push(Line::from(Span::styled(format!("    {about}"), dim)));
+                }
             }
+            draw_panel(
+                area,
+                buf,
+                "Settings",
+                width,
+                body,
+                "↑↓ choose · enter change · tab models · esc close",
+            );
         }
     }
-
-    let mut footer_spans: Vec<Span> = Vec::new();
-    footer_spans.push(Span::styled(
-        "[Enter]",
-        Style::default()
-            .fg(Color::Green)
-            .add_modifier(Modifier::BOLD),
-    ));
-    footer_spans.push(Span::raw(" Select  "));
-    if settings.active_tab == crate::app::SettingsTab::Models {
-        footer_spans.push(Span::styled(
-            "[Space]",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ));
-        footer_spans.push(Span::raw(" Expand  "));
-        footer_spans.push(Span::styled(
-            "[A]dd",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ));
-        footer_spans.push(Span::raw("  "));
-        footer_spans.push(Span::styled(
-            "[E]dit",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ));
-        footer_spans.push(Span::raw("  "));
-        footer_spans.push(Span::styled(
-            "[D]elete",
-            Style::default()
-                .fg(Color::Red)
-                .add_modifier(Modifier::BOLD),
-        ));
-        footer_spans.push(Span::raw("  "));
-    }
-    footer_spans.push(Span::styled(
-        "[Tab]",
-        Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    ));
-    footer_spans.push(Span::raw(" Switch Tab  "));
-    footer_spans.push(Span::styled(
-        "[Esc]",
-        Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    ));
-    footer_spans.push(Span::raw(" Close"));
-    lines.push(Line::from(footer_spans));
-
-    let paragraph = Paragraph::new(lines);
-    Widget::render(&paragraph, inner, buf);
 }
 
 fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
@@ -3096,171 +3149,149 @@ fn draw_file_picker(app: &AppState, area: Rect, buf: &mut Buffer) {
     Widget::render(&paragraph, inner, buf);
 }
 
-/// Draw the model add/edit form as a centered popup.
+/// A form value with a block cursor, scrolled so the cursor stays in
+/// `width` columns. Invisible characters show as `·`, one cell each.
+fn form_value_spans(text: &str, cursor: usize, width: usize) -> Vec<Span<'static>> {
+    let white = Style::default().fg(Color::White);
+    let cursor_style = Style::default().fg(Color::Black).bg(Color::White);
+    let chars: Vec<char> =
+        text.chars().map(|c| if is_hidden_char(c) { '·' } else { c }).collect();
+    let at = text[..cursor.min(text.len())].chars().count();
+    let width = width.max(2);
+    // Start far enough in that the cursor cell fits.
+    let mut start = 0;
+    while start < at && chars[start..at].iter().map(|c| char_cols(*c)).sum::<usize>() + 1 > width {
+        start += 1;
+    }
+    let budget = if at == chars.len() { width - 1 } else { width };
+    let mut end = start;
+    let mut used = 0;
+    while end < chars.len() && used + char_cols(chars[end]) <= budget {
+        used += char_cols(chars[end]);
+        end += 1;
+    }
+    if at < chars.len() {
+        end = end.max(at + 1);
+    }
+    let before: String = chars[start..at.min(end)].iter().collect();
+    let mut spans = vec![Span::styled(before, white)];
+    if at < end {
+        spans.push(Span::styled(chars[at].to_string(), cursor_style));
+        spans.push(Span::styled(chars[at + 1..end].iter().collect::<String>(), white));
+    } else {
+        spans.push(Span::styled(" ", cursor_style));
+    }
+    spans
+}
+
+/// Draw the model add/edit form over settings: the fields in three groups,
+/// a line about the field being edited, and any problem with the entry.
 fn draw_model_form(app: &AppState, area: Rect, buf: &mut Buffer) {
-    use crate::app::ModelFormField;
-
-    let form = match &app.model_form {
-        Some(f) => f,
-        None => return,
+    use crate::app::{ModelFormField as F, ModelFormMode};
+    let Some(form) = &app.model_form else {
+        return;
     };
-
     let title = match &form.mode {
-        crate::app::ModelFormMode::Add => " Add Model ",
-        crate::app::ModelFormMode::Edit(_) => " Edit Model ",
+        ModelFormMode::Add => "Add a model".to_string(),
+        ModelFormMode::Edit(name) => format!("Edit {}", visible_text(name)),
     };
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ));
-
-    let inner = block.inner(area);
-    block.render(area, buf);
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(0),    // fields
-            Constraint::Length(2), // error/help
-            Constraint::Length(1), // footer
-        ])
-        .split(inner);
-
-    let field_area = chunks[0];
-    let help_area = chunks[1];
-    let footer_area = chunks[2];
-
-    // Build field labels and values
-    let field_labels = [
-        "Name",
-        "Model ID",
-        "Provider",
-        "API Base",
-        "API Key",
-        "Max Tokens",
-        "Temperature",
-        "Thinking Budget",
+    let width = panel_width(area, 80);
+    let dim = Style::default().fg(MUTED);
+    let faint = Style::default().fg(FAINT);
+    const LABEL_W: usize = 16;
+    let value_w = (width as usize).saturating_sub(4 + LABEL_W);
+    let active = form.field();
+    let sections: [(&str, &[F]); 3] = [
+        ("Connection", &[F::Name, F::Provider, F::ApiBase, F::ApiKey]),
+        ("Models", &[F::ModelId, F::FastModel, F::OtherModels]),
+        ("Limits", &[F::ContextWindow, F::MaxTokens, F::ThinkingBudget, F::Temperature]),
     ];
-
-    let mut lines: Vec<Line> = Vec::new();
-
-    for (i, label) in field_labels.iter().enumerate() {
-        let active_field = ModelFormField::ALL[form.current_field];
-        let is_active = active_field == ModelFormField::ALL[i];
-        let is_provider = active_field == ModelFormField::Provider;
-
-        // Cursor indicator
-        let cursor = if is_active { "▸ " } else { "  " };
-        let label_style = if is_active {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::White)
-        };
-
-        let value = &form.field_buffers[i];
-        let display_value = if i == 4 && !is_active {
-            // Mask API key when not editing
-            "*".repeat(value.len().min(20))
-        } else if value.is_empty() {
-            "<empty>".to_string()
-        } else {
-            value.clone()
-        };
-
-        let value_style = if value.is_empty() && !is_active {
-            Style::default().fg(Color::DarkGray)
-        } else if is_active {
-            Style::default().fg(Color::White)
-        } else if i == 4 {
-            Style::default().fg(Color::DarkGray)
-        } else {
-            Style::default().fg(Color::Gray)
-        };
-
-        // Cursor field editing indicator
-        let cursor_char = if is_active && !is_provider {
-            // Show cursor position within the field
-            let pos = form.field_cursors[form.current_field].min(display_value.len());
-            format!("{}▌", &display_value[..pos])
-        } else {
-            display_value.clone()
-        };
-
-        lines.push(Line::from(vec![
-            Span::styled(format!("{cursor}{label:>16}: "), label_style),
-            Span::styled(cursor_char, value_style),
-        ]));
-
-        // If provider field is active, show hint
-        if is_provider && is_active {
-            lines.push(Line::from(Span::styled(
-                "                    (Space cycles: OpenAI <-> Anthropic)",
-                Style::default().fg(Color::DarkGray),
-            )));
+    let mut body: Vec<Line<'static>> = Vec::new();
+    let mut focus = 0;
+    for (k, (section, fields)) in sections.iter().enumerate() {
+        if k > 0 {
+            body.push(Line::from(""));
+        }
+        body.push(Line::from(Span::styled(
+            section.to_string(),
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        )));
+        for &field in fields.iter() {
+            let is_active = field == active;
+            let i = field.index();
+            let text = &form.field_buffers[i];
+            let mut spans = vec![
+                Span::styled(if is_active { "› " } else { "  " }, Style::default().fg(ACCENT)),
+                Span::styled(
+                    format!("{:<w$}", field.label(), w = LABEL_W - 2),
+                    if is_active {
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                    } else {
+                        dim
+                    },
+                ),
+            ];
+            match field {
+                F::Provider => {
+                    let words = api_format_words(rusty_core::ProviderType::from_display(text));
+                    if is_active {
+                        spans.push(Span::styled("‹ ", Style::default().fg(ACCENT)));
+                        spans.push(Span::styled(words, Style::default().fg(Color::White)));
+                        spans.push(Span::styled(" ›", Style::default().fg(ACCENT)));
+                    } else {
+                        spans.push(Span::styled(words, Style::default().fg(Color::White)));
+                    }
+                }
+                // The key is never shown, nor how long it is.
+                F::ApiKey => {
+                    if !text.is_empty() {
+                        spans.push(Span::styled("••••••••", Style::default().fg(Color::White)));
+                        spans.push(Span::styled("  new key · ctrl+u clears", faint));
+                    } else {
+                        if is_active {
+                            spans.push(Span::styled(" ", Style::default().bg(Color::White)));
+                            spans.push(Span::raw(" "));
+                        }
+                        spans.push(if form.key_saved {
+                            Span::styled("saved · type to replace", Style::default().fg(OK_GREEN))
+                        } else {
+                            Span::styled("not set", faint)
+                        });
+                    }
+                }
+                _ if is_active => {
+                    spans.extend(form_value_spans(text, form.field_cursors[i], value_w));
+                }
+                _ if text.trim().is_empty() => spans.push(Span::styled("—", faint)),
+                _ => spans.push(Span::styled(visible_text(text), Style::default().fg(Color::White))),
+            }
+            if is_active {
+                focus = body.len();
+            }
+            body.push(Line::from(spans));
         }
     }
-
-    let fields_para = Paragraph::new(lines).wrap(Wrap { trim: false });
-    Widget::render(&fields_para, field_area, buf);
-
-    // Error or help text
-    let mut help_lines: Vec<Line> = Vec::new();
+    let mut tail = vec![
+        Line::from(""),
+        Line::from(Span::styled(active.help().to_string(), dim)),
+    ];
     if let Some(err) = &form.error {
-        help_lines.push(Line::from(Span::styled(
-            format!("  Error: {err}"),
-            Style::default().fg(Color::Red),
-        )));
-    } else {
-        help_lines.push(Line::from(Span::styled(
-            "  Tab/Shift+Tab to navigate fields",
-            Style::default().fg(Color::DarkGray),
+        tail.push(Line::from(Span::styled(
+            visible_text(err),
+            Style::default().fg(ERR_RED).add_modifier(Modifier::BOLD),
         )));
     }
-    let help_para = Paragraph::new(help_lines);
-    Widget::render(&help_para, help_area, buf);
-
-    // Footer
-    let footer_line = Line::from(vec![
-        Span::styled(
-            "[Enter]",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" Save  "),
-        Span::styled(
-            "[Esc]",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" Cancel"),
-        Span::raw("  "),
-        Span::styled(
-            "[Tab]",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" Next Field  "),
-        Span::styled(
-            "[Del]",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" Clear Field"),
-    ]);
-    let footer_para = Paragraph::new(footer_line);
-    Widget::render(&footer_para, footer_area, buf);
+    let room = panel_body_rows(area).saturating_sub(tail.len()).max(1);
+    let mut lines = window_lines(body, focus, room);
+    lines.extend(tail);
+    draw_panel(
+        area,
+        buf,
+        &title,
+        width,
+        lines,
+        "↑↓ or tab move · enter save · ctrl+u clear field · esc back to settings",
+    );
 }
 
 const PROMPT_ACCENT: Color = Color::Rgb(224, 112, 58);
@@ -4525,5 +4556,153 @@ mod slash_menu_tests {
         assert_eq!(rows.len(), 12);
         // Short terminal: the hint line still shows, with fewer commands.
         assert!(rows.iter().any(|r| r.contains("esc to close")), "{rows:#?}");
+    }
+}
+
+#[cfg(test)]
+mod settings_screen_tests {
+    use super::*;
+    use crate::app::{ModelFormField, ModelFormState, SettingsState};
+    use rusty_core::{ModelEntry, PermissionMode, ProviderType};
+
+    fn entry(name: &str, model: &str) -> ModelEntry {
+        ModelEntry {
+            group: "Local".into(),
+            name: name.into(),
+            provider: ProviderType::OpenAI,
+            api_base: "http://local-llm:8000/v1".into(),
+            model: model.into(),
+            available_models: vec![model.into(), "qwen-small".into(), "qwen-big".into()],
+            max_tokens: 32_768,
+            temperature: None,
+            thinking_budget: None,
+            extra_headers: None,
+            context_window: Some(262_144),
+            fast_model: Some("qwen-small".into()),
+        }
+    }
+
+    fn app() -> AppState {
+        let mut app = AppState::default();
+        app.settings_overlay = Some(
+            SettingsState::new(
+                vec![entry("local", "qwen-coder"), entry("spare", "other-model")],
+                "local".into(),
+                None,
+                PermissionMode::Default,
+            )
+            .with_keys_saved(vec!["local".into()]),
+        );
+        app
+    }
+
+    fn screen(app: &mut AppState, w: u16, h: u16) -> String {
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        draw(app, area, &mut buf);
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn models_tab_reads_in_words() {
+        let mut app = app();
+        let s = screen(&mut app, 100, 30);
+        assert!(s.contains("╭ Settings ─"), "{s}");
+        assert!(s.contains("› ● qwen-coder"), "{s}");
+        assert!(s.contains("local · local-llm:8000"), "{s}");
+        assert!(s.contains("in use"), "{s}");
+        assert!(s.contains("OpenAI-compatible API at local-llm:8000 · key saved"), "{s}");
+        assert!(s.contains("Context 262K · replies up to 32K · fast model qwen-small"), "{s}");
+        assert!(s.contains("Also offers qwen-big"), "{s}");
+        assert!(s.contains("enter use · space models · a add"), "{s}");
+        assert!(!s.contains("[Enter]"), "{s}");
+        // Fitted to its content, not three quarters of the screen.
+        assert!(s.lines().filter(|l| l.contains('│')).count() < 20, "{s}");
+    }
+
+    #[test]
+    fn delete_prompt_and_general_tab() {
+        let mut app = app();
+        app.settings_overlay.as_mut().unwrap().confirm_delete = Some("spare".into());
+        let s = screen(&mut app, 100, 30);
+        assert!(s.contains("Delete spare? y to delete · any other key keeps it"), "{s}");
+        let settings = app.settings_overlay.as_mut().unwrap();
+        settings.confirm_delete = None;
+        settings.next_tab();
+        let s = screen(&mut app, 100, 30);
+        assert!(s.contains("› Thinking level"), "{s}");
+        assert!(s.contains("Approvals"), "{s}");
+        assert!(s.contains("kept for next time"), "{s}");
+    }
+
+    #[test]
+    fn form_never_shows_the_key() {
+        let mut app = app();
+        let mut form = ModelFormState::new_edit(&entry("local", "qwen-coder"), true);
+        let s = {
+            app.model_form = Some(form.clone());
+            screen(&mut app, 100, 30)
+        };
+        assert!(s.contains("╭ Edit local ─"), "{s}");
+        assert!(s.contains("saved · type to replace"), "{s}");
+        assert!(s.contains("Connection") && s.contains("Limits"), "{s}");
+        assert!(s.contains("enter save · ctrl+u clear field · esc back to settings"), "{s}");
+        form.current_field = ModelFormField::ApiKey.index();
+        form.insert_paste("sk-very-secret-value\n");
+        app.model_form = Some(form);
+        let s = screen(&mut app, 100, 30);
+        assert!(!s.contains("sk-very"), "{s}");
+        assert!(s.contains("••••••••  new key"), "{s}");
+    }
+
+    #[test]
+    fn nothing_underneath_shows_through_the_form() {
+        let mut app = app();
+        app.model_form = Some(ModelFormState::new_edit(&entry("local", "qwen-coder"), false));
+        let area = Rect::new(0, 0, 100, 30);
+        let mut buf = Buffer::empty(area);
+        // The open tab in settings is underlined; none of it may leak into the form.
+        draw(&mut app, area, &mut buf);
+        for y in 0..30 {
+            for x in 0..100 {
+                let cell = &buf[(x, y)];
+                assert!(
+                    !cell.modifier.contains(Modifier::UNDERLINED),
+                    "underline at {x},{y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_screens_do_not_panic() {
+        for (w, h) in [(100, 30), (40, 12), (24, 6), (10, 3), (3, 2)] {
+            let mut app = app();
+            screen(&mut app, w, h);
+            app.settings_overlay.as_mut().unwrap().next_tab();
+            screen(&mut app, w, h);
+            app.model_form = Some(ModelFormState::new_add());
+            screen(&mut app, w, h);
+        }
+    }
+
+    #[test]
+    fn long_values_keep_the_cursor_in_view() {
+        let text = "https://a-very-long-host-name.example.com/some/long/path/v1";
+        let spans = form_value_spans(text, text.len(), 20);
+        let shown: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(str_cols(&shown) <= 20, "{shown}");
+        assert!(shown.trim_end().ends_with("path/v1"), "{shown}");
+        let spans = form_value_spans(text, 0, 20);
+        let shown: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(shown.starts_with("https://"), "{shown}");
+        assert!(str_cols(&shown) <= 20, "{shown}");
+        let wide = "模型模型模型模型模型模型";
+        let shown: String =
+            form_value_spans(wide, wide.len(), 9).iter().map(|s| s.content.as_ref()).collect();
+        assert!(str_cols(&shown) <= 9, "{shown}");
     }
 }

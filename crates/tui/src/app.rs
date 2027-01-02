@@ -226,160 +226,282 @@ pub enum ModelFormMode {
     Edit(String), // Edit stores the original name for update
 }
 
-/// Editable fields in the model form.
+/// Editable fields in the model form, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelFormField {
     Name,
-    ModelId,
     Provider,
     ApiBase,
     ApiKey,
+    ModelId,
+    FastModel,
+    OtherModels,
+    ContextWindow,
     MaxTokens,
-    Temperature,
     ThinkingBudget,
+    Temperature,
 }
 
 impl ModelFormField {
-    pub const ALL: [ModelFormField; 8] = [
+    pub const ALL: [ModelFormField; 11] = [
         ModelFormField::Name,
-        ModelFormField::ModelId,
         ModelFormField::Provider,
         ModelFormField::ApiBase,
         ModelFormField::ApiKey,
+        ModelFormField::ModelId,
+        ModelFormField::FastModel,
+        ModelFormField::OtherModels,
+        ModelFormField::ContextWindow,
         ModelFormField::MaxTokens,
-        ModelFormField::Temperature,
         ModelFormField::ThinkingBudget,
+        ModelFormField::Temperature,
     ];
 
     pub fn label(&self) -> &'static str {
         match self {
             Self::Name => "Name",
-            Self::ModelId => "Model ID",
-            Self::Provider => "Provider",
-            Self::ApiBase => "API Base URL",
-            Self::ApiKey => "API Key",
-            Self::MaxTokens => "Max Tokens",
+            Self::Provider => "API format",
+            Self::ApiBase => "Base URL",
+            Self::ApiKey => "API key",
+            Self::ModelId => "Model",
+            Self::FastModel => "Fast model",
+            Self::OtherModels => "Other models",
+            Self::ContextWindow => "Context",
+            Self::MaxTokens => "Max reply",
+            Self::ThinkingBudget => "Thinking",
             Self::Temperature => "Temperature",
-            Self::ThinkingBudget => "Thinking Budget",
         }
+    }
+
+    /// One line under the field while it is being edited.
+    pub fn help(&self) -> &'static str {
+        match self {
+            Self::Name => "A short name for this entry, shown in the status line and /settings",
+            Self::Provider => "space or ←→ to switch · OpenAI-compatible covers most providers",
+            Self::ApiBase => "The provider's API address, e.g. https://api.example.com/v1",
+            Self::ApiKey => "Stored in Rusty's settings · leave empty to keep the current key",
+            Self::ModelId => "The model ID the provider expects",
+            Self::FastModel => "Optional cheaper model for summaries and background work",
+            Self::OtherModels => "Optional, comma-separated: other model IDs this provider offers",
+            Self::ContextWindow => "Tokens the model can read at once, e.g. 200000 · optional",
+            Self::MaxTokens => "Longest reply in tokens",
+            Self::ThinkingBudget => "Tokens the model may spend thinking · optional",
+            Self::Temperature => "Optional, 0 to 2 · leave empty for the provider's default",
+        }
+    }
+
+    /// Position in `ALL`, and so in the form's buffers.
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|f| *f == self).unwrap_or(0)
     }
 }
 
-/// State for the model add/edit form popup.
+const FORM_FIELDS: usize = ModelFormField::ALL.len();
+
+/// State for the model add/edit form.
 #[derive(Debug, Clone)]
 pub struct ModelFormState {
     pub mode: ModelFormMode,
     pub current_field: usize,
-    pub field_buffers: [String; 8],
-    pub field_cursors: [usize; 8],
+    pub field_buffers: [String; FORM_FIELDS],
+    /// Byte offset of the cursor in each buffer, always on a char boundary.
+    pub field_cursors: [usize; FORM_FIELDS],
     pub error: Option<String>,
-    pub confirm_delete: bool,
+    /// The entry being edited: fields the form doesn't show (group, extra
+    /// headers) are kept from it.
+    pub original: Option<rusty_core::ModelEntry>,
+    /// Whether a key is already saved for the entry being edited.
+    pub key_saved: bool,
+    /// Host the user agreed to send the saved key to after the base URL
+    /// moved to a different server.
+    pub key_host_ok: Option<String>,
 }
 
 impl ModelFormState {
-    /// Create a blank form for adding a new model.
+    /// A blank form for adding a model.
     pub fn new_add() -> Self {
-        Self {
+        let mut form = Self {
             mode: ModelFormMode::Add,
             current_field: 0,
-            field_buffers: [
-                String::new(),       // Name
-                String::new(),       // Model ID
-                "OpenAI".to_string(), // Provider (default)
-                String::new(),       // API Base
-                String::new(),       // API Key
-                "16384".to_string(), // Max Tokens
-                String::new(),       // Temperature
-                String::new(),       // Thinking Budget
-            ],
-            field_cursors: [0, 0, 7, 0, 0, 5, 0, 0], // cursor after "OpenAI" and "16384"
+            field_buffers: Default::default(),
+            field_cursors: [0; FORM_FIELDS],
             error: None,
-            confirm_delete: false,
-        }
+            original: None,
+            key_saved: false,
+            key_host_ok: None,
+        };
+        form.set(ModelFormField::Provider, "OpenAI");
+        form.set(ModelFormField::MaxTokens, "16384");
+        form
     }
 
-    /// Create a form pre-filled from an existing model entry for editing.
-    pub fn new_edit(entry: &crate::model_registry::ModelEntry) -> Self {
-        Self {
+    /// A form filled in from an existing entry.
+    pub fn new_edit(entry: &crate::model_registry::ModelEntry, key_saved: bool) -> Self {
+        let mut form = Self {
             mode: ModelFormMode::Edit(entry.name.clone()),
             current_field: 0,
-            field_buffers: [
-                entry.name.clone(),
-                entry.model.clone(),
-                entry.provider.to_string(),
-                entry.api_base.clone(),
-                String::new(), // API key not shown for security
-                entry.max_tokens.to_string(),
-                entry.temperature.map(|t| format!("{t}")).unwrap_or_default(),
-                entry.thinking_budget.map(|t| t.to_string()).unwrap_or_default(),
-            ],
-            field_cursors: [
-                entry.name.len(),
-                entry.model.len(),
-                entry.provider.to_string().len(),
-                entry.api_base.len(),
-                0,
-                entry.max_tokens.to_string().len(),
-                entry.temperature.map(|t| format!("{t}").len()).unwrap_or(0),
-                entry.thinking_budget.map(|t| t.to_string().len()).unwrap_or(0),
-            ],
+            field_buffers: Default::default(),
+            field_cursors: [0; FORM_FIELDS],
             error: None,
-            confirm_delete: false,
-        }
+            original: Some(entry.clone()),
+            key_saved,
+            key_host_ok: None,
+        };
+        let others: Vec<&str> = entry
+            .available_models
+            .iter()
+            .map(String::as_str)
+            .filter(|m| *m != entry.model && Some(*m) != entry.fast_model.as_deref())
+            .collect();
+        form.set(ModelFormField::Name, &entry.name);
+        form.set(ModelFormField::Provider, &entry.provider.to_string());
+        form.set(ModelFormField::ApiBase, &entry.api_base);
+        form.set(ModelFormField::ModelId, &entry.model);
+        form.set(ModelFormField::FastModel, entry.fast_model.as_deref().unwrap_or(""));
+        form.set(ModelFormField::OtherModels, &others.join(", "));
+        form.set(
+            ModelFormField::ContextWindow,
+            &entry.context_window.map(|c| c.to_string()).unwrap_or_default(),
+        );
+        form.set(ModelFormField::MaxTokens, &entry.max_tokens.to_string());
+        form.set(
+            ModelFormField::ThinkingBudget,
+            &entry.thinking_budget.map(|t| t.to_string()).unwrap_or_default(),
+        );
+        form.set(
+            ModelFormField::Temperature,
+            &entry.temperature.map(|t| format!("{t}")).unwrap_or_default(),
+        );
+        form
     }
 
-    /// Validate the form and return a ModelEntry if valid.
-    pub fn build_entry(&self) -> Result<rusty_core::ModelEntry, String> {
-        let name = self.field_buffers[0].trim().to_string();
-        let model_id = self.field_buffers[1].trim().to_string();
-        // Provider is a read-only field whose value is cycled via key input.
-        let provider = rusty_core::ProviderType::from_display(&self.field_buffers[2]);
-        let api_base = self.field_buffers[3].trim().to_string();
-        let max_tokens_str = self.field_buffers[5].trim().to_string();
-        let temp_str = self.field_buffers[6].trim().to_string();
-        let budget_str = self.field_buffers[7].trim().to_string();
+    /// Replace a field's text and put the cursor at its end.
+    pub fn set(&mut self, field: ModelFormField, value: &str) {
+        let i = field.index();
+        self.field_buffers[i] = value.to_string();
+        self.field_cursors[i] = value.len();
+    }
 
-        if name.is_empty() {
-            return Err("Name is required".into());
+    pub fn get(&self, field: ModelFormField) -> &str {
+        self.field_buffers[field.index()].trim()
+    }
+
+    pub fn field(&self) -> ModelFormField {
+        ModelFormField::ALL[self.current_field]
+    }
+
+    /// When an edit points the base URL at a different host and the saved
+    /// key would go with it, the new host (so the user can be asked first).
+    pub fn key_moves_to(&self, entry: &rusty_core::ModelEntry) -> Option<String> {
+        let original = self.original.as_ref()?;
+        if !self.key_saved || !self.get(ModelFormField::ApiKey).is_empty() {
+            return None;
         }
-        if model_id.is_empty() {
-            return Err("Model ID is required".into());
+        let old = crate::model_registry::host_of(&original.api_base).to_ascii_lowercase();
+        let new = crate::model_registry::host_of(&entry.api_base).to_ascii_lowercase();
+        (old != new && self.key_host_ok.as_deref() != Some(new.as_str())).then_some(new)
+    }
+
+    /// Insert pasted text at the cursor of the focused field. Every field is
+    /// one line: escape sequences are dropped, other control characters
+    /// (newlines included) become spaces, and the ends are trimmed, so a key
+    /// copied with a trailing newline goes in clean. The format field takes
+    /// no text.
+    pub fn insert_paste(&mut self, text: &str) {
+        const MAX_FIELD_PASTE: usize = 4096;
+        if self.field() == ModelFormField::Provider {
+            return;
+        }
+        let clean: String = sanitize_paste_text(text)
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(MAX_FIELD_PASTE)
+            .collect();
+        let clean = clean.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let i = self.current_field;
+        let cur = self.field_cursors[i].min(self.field_buffers[i].len());
+        self.field_buffers[i].insert_str(cur, clean);
+        self.field_cursors[i] = cur + clean.len();
+        self.error = None;
+    }
+
+    /// Validate the form and build the entry it describes.
+    /// A problem comes back with the field to fix, so the form can move there.
+    pub fn build_entry(&self) -> Result<rusty_core::ModelEntry, (ModelFormField, String)> {
+        use ModelFormField as F;
+        let name = self.get(F::Name).to_string();
+        let model = self.get(F::ModelId).to_string();
+        let api_base = self.get(F::ApiBase).to_string();
+        let bad = |field: F, msg: &str| Err((field, msg.to_string()));
+        if name.is_empty() {
+            return bad(F::Name, "Give the entry a name");
         }
         if api_base.is_empty() {
-            return Err("API Base URL is required".into());
+            return bad(F::ApiBase, "Enter the base URL");
         }
-
-        let max_tokens: u32 = if max_tokens_str.is_empty() {
-            16384
-        } else {
-            max_tokens_str.parse().map_err(|_| "Max Tokens must be a number")?
+        if !(api_base.starts_with("https://") || api_base.starts_with("http://")) {
+            return bad(F::ApiBase, "The base URL must start with https:// or http://");
+        }
+        if model.is_empty() {
+            return bad(F::ModelId, "Enter the model ID");
+        }
+        let number = |field: F| -> Result<Option<u32>, (F, String)> {
+            let text = self.get(field);
+            if text.is_empty() {
+                return Ok(None);
+            }
+            text.replace(['_', ','], "")
+                .parse()
+                .map(Some)
+                .map_err(|_| (field, format!("{} must be a whole number", field.label())))
         };
-
-        let temperature: Option<f32> = if temp_str.is_empty() {
-            None
-        } else {
-            Some(temp_str.parse().map_err(|_| "Temperature must be a number")?)
+        let context_window = number(F::ContextWindow)?;
+        let max_tokens = number(F::MaxTokens)?.unwrap_or(16_384);
+        let thinking_budget = number(F::ThinkingBudget)?;
+        let temperature: Option<f32> = match self.get(F::Temperature) {
+            "" => None,
+            t => {
+                let v: f32 = t
+                    .parse()
+                    .map_err(|_| (F::Temperature, "Temperature must be a number".to_string()))?;
+                if !(0.0..=2.0).contains(&v) {
+                    return bad(F::Temperature, "Temperature must be between 0 and 2");
+                }
+                Some(v)
+            }
         };
-
-        let thinking_budget: Option<u32> = if budget_str.is_empty() {
-            None
-        } else {
-            Some(budget_str.parse().map_err(|_| "Thinking Budget must be a number")?)
-        };
-
+        let fast_model = Some(self.get(F::FastModel).to_string()).filter(|f| !f.is_empty());
+        // The models this entry offers: the main one, the fast one, then the rest.
+        let mut available_models = vec![model.clone()];
+        for m in fast_model
+            .iter()
+            .cloned()
+            .chain(self.get(F::OtherModels).split(',').map(|m| m.trim().to_string()))
+        {
+            if !m.is_empty() && !available_models.contains(&m) {
+                available_models.push(m);
+            }
+        }
+        let original = self.original.as_ref();
         Ok(rusty_core::ModelEntry {
-            group: String::new(),
+            group: original
+                .map(|o| o.group.clone())
+                .filter(|g| !g.is_empty())
+                .unwrap_or_else(|| "My models".to_string()),
             name,
-            provider,
+            provider: rusty_core::ProviderType::from_display(self.get(F::Provider)),
             api_base,
-            model: model_id,
-            available_models: Vec::new(),
+            model,
+            available_models,
             max_tokens,
             temperature,
             thinking_budget,
-            extra_headers: None,
-            context_window: None,
-            fast_model: None,
+            extra_headers: original.and_then(|o| o.extra_headers.clone()),
+            context_window,
+            fast_model,
         })
     }
 }
@@ -883,6 +1005,12 @@ pub struct SettingsState {
     pub general_thinking_level: Option<rusty_core::ThinkingLevel>,
     /// Current permission mode value (for General tab display and cycling).
     pub general_permission_mode: rusty_core::PermissionMode,
+    /// Names of entries that have an API key saved (never the keys themselves).
+    pub keys_saved: Vec<String>,
+    /// Entry waiting for the user to confirm deletion with `y`.
+    pub confirm_delete: Option<String>,
+    /// One-line notice shown under the list until the next key press.
+    pub notice: Option<String>,
 }
 
 impl SettingsState {
@@ -908,6 +1036,81 @@ impl SettingsState {
             general_selected: 0,
             general_thinking_level: thinking_level,
             general_permission_mode: permission_mode,
+            keys_saved: Vec::new(),
+            confirm_delete: None,
+            notice: None,
+        }
+    }
+
+    /// Record names of entries that already have an API key saved.
+    pub fn with_keys_saved(mut self, names: Vec<String>) -> Self {
+        self.keys_saved = names;
+        self
+    }
+
+    /// Whether the entry called `name` has an API key saved.
+    pub fn key_saved(&self, name: &str) -> bool {
+        self.keys_saved.iter().any(|n| n == name)
+    }
+
+    /// Reflect a saved add/edit in the cached list so the overlay stays
+    /// accurate without reloading. `old_name` is the entry's name before an
+    /// edit (None when adding).
+    pub fn apply_saved(
+        &mut self,
+        old_name: Option<&str>,
+        entry: &crate::model_registry::ModelEntry,
+        key_given: bool,
+    ) {
+        let had_key = old_name.map(|n| self.key_saved(n)).unwrap_or(false);
+        if let Some(old) = old_name {
+            self.keys_saved.retain(|n| n != old);
+            if self.active_model_name == old {
+                self.active_model_name = entry.name.clone();
+            }
+        }
+        let pos = old_name.and_then(|old| self.models.iter().position(|m| m.name == old));
+        match pos {
+            Some(i) => {
+                self.models[i] = entry.clone();
+                self.selected = i;
+            }
+            None => {
+                self.models.push(entry.clone());
+                self.selected = self.models.len() - 1;
+            }
+        }
+        if (key_given || had_key) && !self.key_saved(&entry.name) {
+            self.keys_saved.push(entry.name.clone());
+        }
+        self.expanded = None;
+        self.notice = Some(format!("Saved {}", entry.name));
+    }
+
+    /// Drop the entry called `name` from the cached list.
+    pub fn remove(&mut self, name: &str) {
+        if let Some(i) = self.models.iter().position(|m| m.name == name) {
+            self.models.remove(i);
+            self.keys_saved.retain(|n| n != name);
+            self.expanded = None;
+            if self.selected >= self.models.len() {
+                self.selected = self.models.len().saturating_sub(1);
+            } else if self.selected > i {
+                self.selected -= 1;
+            }
+            // Keep the cursor on a model row in display order.
+            let rows = self.display_rows();
+            if !rows
+                .iter()
+                .any(|r| matches!(r, DisplayRow::ModelEntry(k) if *k == self.selected))
+            {
+                if let Some(DisplayRow::ModelEntry(k)) = rows
+                    .iter()
+                    .find(|r| matches!(r, DisplayRow::ModelEntry(_)))
+                {
+                    self.selected = *k;
+                }
+            }
         }
     }
 
@@ -1868,148 +2071,128 @@ impl AppState {
             return;
         }
 
-        // If model form is active, handle it exclusively
+        // If model form is active, handle it exclusively. It sits on top of
+        // /settings: closing it (esc, or enter to save) goes back there.
         if let Some(ref mut form) = self.model_form {
-            // If in delete confirmation mode
-            if form.confirm_delete {
-                match key.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') => {
-                        if let ModelFormMode::Edit(ref name) = form.mode {
-                            let model_name = name.clone();
-                            self.model_form = None;
-                            self.pending_commands.push_back(TuiCommand::DeleteModel(model_name));
-                        }
-                        self.needs_redraw = true;
-                    }
-                    _ => {
-                        form.confirm_delete = false;
-                        self.needs_redraw = true;
-                    }
-                }
-                return;
-            }
-
+            let field = form.field();
+            let i = form.current_field;
             match key.code {
                 KeyCode::Esc => {
                     self.model_form = None;
-                    self.needs_redraw = true;
                 }
                 KeyCode::Tab | KeyCode::Down => {
-                    form.current_field = (form.current_field + 1) % ModelFormField::ALL.len();
+                    form.current_field = (i + 1) % FORM_FIELDS;
                     form.error = None;
-                    self.needs_redraw = true;
                 }
                 KeyCode::BackTab | KeyCode::Up => {
-                    form.current_field = if form.current_field == 0 {
-                        ModelFormField::ALL.len() - 1
-                    } else {
-                        form.current_field - 1
-                    };
+                    form.current_field = (i + FORM_FIELDS - 1) % FORM_FIELDS;
                     form.error = None;
-                    self.needs_redraw = true;
                 }
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                    if field == ModelFormField::Provider =>
+                {
+                    let p = rusty_core::ProviderType::from_display(form.get(field)).cycle();
+                    form.set(field, &p.to_string());
+                    form.error = None;
+                }
+                KeyCode::Char(_) if field == ModelFormField::Provider => {}
                 KeyCode::Left => {
-                    let cursor = &mut form.field_cursors[form.current_field];
-                    *cursor = cursor.saturating_sub(1);
-                    self.needs_redraw = true;
+                    let buf = &form.field_buffers[i];
+                    let cur = form.field_cursors[i].min(buf.len());
+                    form.field_cursors[i] = buf[..cur].char_indices().next_back().map_or(0, |(p, _)| p);
                 }
                 KeyCode::Right => {
-                    let buf_len = form.field_buffers[form.current_field].len();
-                    let cursor = &mut form.field_cursors[form.current_field];
-                    if *cursor < buf_len {
-                        *cursor += 1;
-                    }
-                    self.needs_redraw = true;
+                    let buf = &form.field_buffers[i];
+                    let cur = form.field_cursors[i].min(buf.len());
+                    form.field_cursors[i] = buf[cur..].chars().next().map_or(cur, |c| cur + c.len_utf8());
                 }
-                KeyCode::Char('d') if form.mode != ModelFormMode::Add && form.current_field == 0 => {
-                    // 'd' on Name field in edit mode triggers delete confirmation
-                    form.confirm_delete = true;
-                    self.needs_redraw = true;
-                }
-                KeyCode::Enter => {
-                    // Submit the form
-                    match form.build_entry() {
-                        Ok(entry) => {
-                            let api_key = form.field_buffers[4].trim().to_string();
-                            let model_name = entry.name.clone();
-                            let old_name = match &form.mode {
-                                ModelFormMode::Edit(name) => Some(name.clone()),
-                                ModelFormMode::Add => None,
-                            };
+                KeyCode::Home => form.field_cursors[i] = 0,
+                KeyCode::End => form.field_cursors[i] = form.field_buffers[i].len(),
+                KeyCode::Enter => match form.build_entry() {
+                    Ok(entry) => {
+                        let api_key = form.get(ModelFormField::ApiKey).to_string();
+                        let old_name = match &form.mode {
+                            ModelFormMode::Edit(name) => Some(name.clone()),
+                            ModelFormMode::Add => None,
+                        };
+                        let duplicate = self.settings_overlay.as_ref().is_some_and(|s| {
+                            s.models.iter().any(|m| {
+                                m.name == entry.name && Some(&m.name) != old_name.as_ref()
+                            })
+                        });
+                        if duplicate {
+                            form.error = Some(format!("There's already an entry called {}", entry.name));
+                        } else if let Some(host) = form.key_moves_to(&entry) {
+                            // The saved key would go to a different server: ask first.
+                            form.error = Some(format!(
+                                "The saved key would now be sent to {host} · enter again to allow, or type a new key"
+                            ));
+                            form.key_host_ok = Some(host);
+                            form.current_field = ModelFormField::ApiKey.index();
+                        } else {
                             self.model_form = None;
-                            if let Some(old) = old_name {
-                                self.pending_commands.push_back(TuiCommand::UpdateModel(old, entry));
-                            } else {
-                                self.pending_commands.push_back(TuiCommand::AddModel(entry));
+                            if let Some(settings) = self.settings_overlay.as_mut() {
+                                settings.apply_saved(old_name.as_deref(), &entry, !api_key.is_empty());
                             }
+                            let name = entry.name.clone();
+                            self.pending_commands.push_back(match old_name {
+                                Some(old) => TuiCommand::UpdateModel(old, entry),
+                                None => TuiCommand::AddModel(entry),
+                            });
                             if !api_key.is_empty() {
-                                self.pending_commands.push_back(TuiCommand::SetModelApiKey(model_name, api_key));
+                                self.pending_commands.push_back(TuiCommand::SetModelApiKey(name, api_key));
                             }
-                            self.needs_redraw = true;
-                        }
-                        Err(e) => {
-                            form.error = Some(e);
-                            self.needs_redraw = true;
                         }
                     }
+                    Err((bad, e)) => {
+                        form.current_field = bad.index();
+                        form.error = Some(e);
+                    }
+                },
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    form.set(field, "");
                 }
-                KeyCode::Char(c) => {
-                    // Provider field is read-only text; cycle on space, ignore other chars.
-                    if ModelFormField::ALL[form.current_field] == ModelFormField::Provider {
-                        if c == ' ' {
-                            let p = rusty_core::ProviderType::from_display(&form.field_buffers[2])
-                                .cycle();
-                            form.field_buffers[2] = p.to_string();
-                            form.field_cursors[2] = form.field_buffers[2].len();
-                            form.error = None;
-                            self.needs_redraw = true;
-                        }
-                        return;
-                    }
-                    let buf = &mut form.field_buffers[form.current_field];
-                    let cursor = form.field_cursors[form.current_field];
-                    if cursor <= buf.len() {
-                        buf.insert(cursor, c);
-                        form.field_cursors[form.current_field] += c.len_utf8();
-                        form.error = None;
-                        self.needs_redraw = true;
-                    }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let cur = form.field_cursors[i].min(form.field_buffers[i].len());
+                    form.field_buffers[i].insert(cur, c);
+                    form.field_cursors[i] = cur + c.len_utf8();
+                    form.error = None;
                 }
                 KeyCode::Backspace => {
-                    let cursor = form.field_cursors[form.current_field];
-                    if cursor > 0 {
-                        let buf = &mut form.field_buffers[form.current_field];
-                        let prev = buf[..cursor]
-                            .char_indices()
-                            .last()
-                            .map(|(i, _)| i)
-                            .unwrap_or(0);
-                        buf.drain(prev..cursor);
-                        form.field_cursors[form.current_field] = prev;
+                    let buf = &mut form.field_buffers[i];
+                    let cur = form.field_cursors[i].min(buf.len());
+                    if let Some((p, _)) = buf[..cur].char_indices().next_back() {
+                        buf.replace_range(p..cur, "");
+                        form.field_cursors[i] = p;
                         form.error = None;
-                        self.needs_redraw = true;
                     }
                 }
                 KeyCode::Delete => {
-                    let cursor = form.field_cursors[form.current_field];
-                    let buf = &mut form.field_buffers[form.current_field];
-                    if cursor < buf.len() {
-                        let next = buf[cursor..]
-                            .char_indices()
-                            .nth(1)
-                            .map(|(i, _)| cursor + i)
-                            .unwrap_or(buf.len());
-                        buf.drain(cursor..next);
-                        self.needs_redraw = true;
+                    let buf = &mut form.field_buffers[i];
+                    let cur = form.field_cursors[i].min(buf.len());
+                    if let Some(c) = buf[cur..].chars().next() {
+                        buf.replace_range(cur..cur + c.len_utf8(), "");
                     }
                 }
                 _ => {}
             }
+            self.needs_redraw = true;
             return;
         }
 
         // If settings overlay is active, handle it exclusively
         if let Some(ref mut settings) = self.settings_overlay {
+            // Any key clears a notice; a pending delete takes y, anything else keeps it.
+            settings.notice = None;
+            if let Some(name) = settings.confirm_delete.take() {
+                if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    settings.remove(&name);
+                    settings.notice = Some(format!("Deleted {name}"));
+                    self.pending_commands.push_back(TuiCommand::DeleteModel(name));
+                }
+                self.needs_redraw = true;
+                return;
+            }
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     settings.select_previous();
@@ -2072,40 +2255,35 @@ impl AppState {
                     return;
                 }
                 KeyCode::Char('a') => {
-                    // Add new model (only in Models tab)
+                    // Add a model; the form opens over the list and returns to it.
                     if settings.active_tab == SettingsTab::Models {
                         self.model_form = Some(ModelFormState::new_add());
-                        self.settings_overlay = None;
                         self.needs_redraw = true;
                     }
                     return;
                 }
                 KeyCode::Char('e') => {
-                    // Edit selected model (only in Models tab)
                     if settings.active_tab == SettingsTab::Models {
                         if let Some(entry) = settings.selected_model() {
-                            let entry_clone = entry.clone();
-                            self.model_form = Some(ModelFormState::new_edit(&entry_clone));
-                            self.settings_overlay = None;
+                            let key_saved = settings.keys_saved.contains(&entry.name);
+                            self.model_form = Some(ModelFormState::new_edit(entry, key_saved));
                             self.needs_redraw = true;
                         }
                     }
                     return;
                 }
                 KeyCode::Char('d') => {
-                    // Delete selected model (only in Models tab)
+                    // Deleting asks first; the model in use can't be deleted.
                     if settings.active_tab == SettingsTab::Models {
-                        if let Some(entry) = settings.selected_model() {
-                            let name = entry.name.clone();
-                            // Check if it's the active model
+                        if let Some(name) = settings.selected_model().map(|e| e.name.clone()) {
                             if settings.active_model_name == name {
-                                // Cannot delete active model — could show error but for now just ignore
-                                self.needs_redraw = true;
+                                settings.notice =
+                                    Some(format!("{name} is in use · switch to another model first"));
                             } else {
-                                self.pending_commands.push_back(TuiCommand::DeleteModel(name));
-                                self.needs_redraw = true;
+                                settings.confirm_delete = Some(name);
                             }
                         }
+                        self.needs_redraw = true;
                     }
                     return;
                 }
@@ -2637,6 +2815,17 @@ impl AppState {
     /// Handle terminal bracketed paste event (from crossterm Event::Paste).
     /// This is called when the terminal sends paste events via bracketed paste mode.
     pub fn handle_bracketed_paste(&mut self, text: String) {
+        // With the model form open a paste goes into its focused field (most
+        // people paste their API key); it must never reach the chat draft
+        // behind it. Settings without the form takes no paste at all.
+        if let Some(form) = self.model_form.as_mut() {
+            form.insert_paste(&text);
+            self.needs_redraw = true;
+            return;
+        }
+        if self.settings_overlay.is_some() {
+            return;
+        }
         if let Some(prompt) = self.permission_prompt.as_mut() {
             // A paste goes into the "what to do instead" field when it's open,
             // and never reaches the choices.
@@ -4107,5 +4296,275 @@ mod tests {
             assert!(s.thinking_text.is_empty());
             assert!(s.pending_tools.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use rusty_core::{ModelEntry, PermissionMode, ProviderType};
+
+    fn entry(name: &str, model: &str) -> ModelEntry {
+        ModelEntry {
+            group: "Kimi".into(),
+            name: name.into(),
+            provider: ProviderType::OpenAI,
+            api_base: "https://api.example.com/v1".into(),
+            model: model.into(),
+            available_models: vec![model.into(), "fast-1".into(), "extra-1".into()],
+            max_tokens: 32_768,
+            temperature: None,
+            thinking_budget: Some(4096),
+            extra_headers: Some(std::collections::HashMap::from([(
+                "X-Test".to_string(),
+                "1".to_string(),
+            )])),
+            context_window: Some(262_144),
+            fast_model: Some("fast-1".into()),
+        }
+    }
+
+    fn app() -> AppState {
+        AppState {
+            settings_overlay: Some(
+                SettingsState::new(
+                    vec![entry("main", "model-a"), entry("spare", "model-b")],
+                    "main".into(),
+                    None,
+                    PermissionMode::Default,
+                )
+                .with_keys_saved(vec!["main".into()]),
+            ),
+            ..AppState::default()
+        }
+    }
+
+    fn press(app: &mut AppState, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn type_text(app: &mut AppState, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    #[test]
+    fn editing_keeps_fields_the_form_does_not_show() {
+        let original = entry("main", "model-a");
+        let built = ModelFormState::new_edit(&original, true).build_entry().unwrap();
+        assert_eq!(built.group, "Kimi");
+        assert_eq!(built.extra_headers, original.extra_headers);
+        assert_eq!(built.context_window, Some(262_144));
+        assert_eq!(built.fast_model.as_deref(), Some("fast-1"));
+        assert_eq!(built.available_models, original.available_models);
+        assert_eq!(built.thinking_budget, Some(4096));
+        assert_eq!(built.max_tokens, 32_768);
+    }
+
+    #[test]
+    fn form_checks_url_and_numbers() {
+        let mut form = ModelFormState::new_edit(&entry("main", "model-a"), false);
+        form.set(ModelFormField::ApiBase, "api.example.com");
+        assert_eq!(form.build_entry().unwrap_err().0, ModelFormField::ApiBase);
+        form.set(ModelFormField::ApiBase, "http://local-llm:8000/v1");
+        form.set(ModelFormField::Temperature, "2.5");
+        assert!(form.build_entry().unwrap_err().1.contains("between 0 and 2"));
+        form.set(ModelFormField::Temperature, "");
+        form.set(ModelFormField::ContextWindow, "1_000_000");
+        assert_eq!(form.build_entry().unwrap().context_window, Some(1_000_000));
+        form.set(ModelFormField::MaxTokens, "lots");
+        assert_eq!(
+            form.build_entry().unwrap_err(),
+            (ModelFormField::MaxTokens, "Max reply must be a whole number".to_string())
+        );
+    }
+
+    #[test]
+    fn form_cursor_moves_by_characters() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('e'));
+        press(&mut app, KeyCode::Char('u'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "模型é");
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        type_text(&mut app, "d");
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Delete);
+        let form = app.model_form.as_ref().unwrap();
+        // "d" goes into the name rather than starting a delete.
+        assert_eq!(form.get(ModelFormField::Name), "dé");
+    }
+
+    #[test]
+    fn esc_in_the_form_goes_back_to_settings() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.model_form.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.model_form.is_none());
+        assert!(app.settings_overlay.is_some());
+    }
+
+    #[test]
+    fn delete_asks_first() {
+        let mut app = app();
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('d'));
+        let s = app.settings_overlay.as_ref().unwrap();
+        assert_eq!(s.confirm_delete.as_deref(), Some("spare"));
+        assert!(app.pending_commands.is_empty());
+        // Anything but y keeps it.
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.settings_overlay.as_ref().unwrap().models.len(), 2);
+        assert!(app.pending_commands.is_empty());
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('y'));
+        let s = app.settings_overlay.as_ref().unwrap();
+        assert_eq!(s.models.len(), 1);
+        assert_eq!(s.selected, 0);
+        assert!(matches!(
+            app.pending_commands.pop_front(),
+            Some(TuiCommand::DeleteModel(name)) if name == "spare"
+        ));
+    }
+
+    #[test]
+    fn the_model_in_use_is_not_deleted() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('d'));
+        let s = app.settings_overlay.as_ref().unwrap();
+        assert!(s.confirm_delete.is_none());
+        assert!(s.notice.as_deref().unwrap().contains("in use"));
+    }
+
+    #[test]
+    fn saving_a_rename_updates_the_list_and_keeps_the_key() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('e'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "kimi");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.model_form.is_none());
+        let s = app.settings_overlay.as_ref().unwrap();
+        assert_eq!(s.models[0].name, "kimi");
+        assert_eq!(s.active_model_name, "kimi");
+        assert!(s.key_saved("kimi"));
+        assert!(!s.key_saved("main"));
+        assert!(matches!(
+            app.pending_commands.pop_front(),
+            Some(TuiCommand::UpdateModel(old, e)) if old == "main" && e.name == "kimi"
+        ));
+        // No key was typed, so none is sent.
+        assert!(app.pending_commands.is_empty());
+    }
+
+    #[test]
+    fn a_duplicate_name_is_refused() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('e'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "spare");
+        press(&mut app, KeyCode::Enter);
+        let form = app.model_form.as_ref().unwrap();
+        assert!(form.error.as_deref().unwrap().contains("already"));
+        assert!(app.pending_commands.is_empty());
+    }
+
+    #[test]
+    fn a_pasted_key_goes_into_the_form_not_the_chat() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('e'));
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Tab);
+        }
+        assert_eq!(app.model_form.as_ref().unwrap().field(), ModelFormField::ApiKey);
+        app.handle_bracketed_paste("sk-test\n".into());
+        assert_eq!(app.model_form.as_ref().unwrap().get(ModelFormField::ApiKey), "sk-test");
+        assert!(app.input.is_empty());
+        // Control characters and escape sequences don't get in.
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.handle_bracketed_paste(" sk-\x1b[31ma\tb\r\n".into());
+        assert_eq!(app.model_form.as_ref().unwrap().get(ModelFormField::ApiKey), "sk-a b");
+        // The format field takes no text.
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::BackTab);
+        app.handle_bracketed_paste("Anthropic".into());
+        assert_eq!(app.model_form.as_ref().unwrap().get(ModelFormField::Provider), "OpenAI");
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn moving_a_saved_key_to_another_host_asks_first() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('e'));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "https://other.example.net/v1");
+        press(&mut app, KeyCode::Enter);
+        let form = app.model_form.as_ref().expect("form stays open");
+        assert!(form.error.as_deref().unwrap().contains("other.example.net"));
+        assert_eq!(form.field(), ModelFormField::ApiKey);
+        assert!(app.pending_commands.is_empty());
+        // A second enter allows it.
+        press(&mut app, KeyCode::Enter);
+        assert!(app.model_form.is_none());
+        assert!(matches!(app.pending_commands.pop_front(), Some(TuiCommand::UpdateModel(..))));
+    }
+
+    #[test]
+    fn a_new_key_or_same_host_does_not_ask() {
+        // Same host, different path.
+        let mut form = ModelFormState::new_edit(&entry("main", "model-a"), true);
+        form.set(ModelFormField::ApiBase, "https://api.example.com/v2");
+        assert_eq!(form.key_moves_to(&form.build_entry().unwrap()), None);
+        // A new key typed for the new host.
+        form.set(ModelFormField::ApiBase, "https://other.example.net/v1");
+        form.set(ModelFormField::ApiKey, "sk-new");
+        assert_eq!(form.key_moves_to(&form.build_entry().unwrap()), None);
+        // No key saved: nothing to move.
+        let mut form = ModelFormState::new_edit(&entry("spare", "model-b"), false);
+        form.set(ModelFormField::ApiBase, "https://other.example.net/v1");
+        assert_eq!(form.key_moves_to(&form.build_entry().unwrap()), None);
+    }
+
+    #[test]
+    fn settings_without_the_form_drops_a_paste() {
+        let mut app = app();
+        app.handle_bracketed_paste("sk-test".into());
+        assert!(app.input.is_empty());
+        assert!(app.model_form.is_none());
+    }
+
+    #[test]
+    fn adding_with_a_key_sends_both() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('a'));
+        type_text(&mut app, "local");
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('x')); // ignored on the format field
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "http://local-llm:8000/v1");
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "secret");
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "qwen");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.model_form.is_none());
+        let s = app.settings_overlay.as_ref().unwrap();
+        assert_eq!(s.models.len(), 3);
+        assert_eq!(s.selected, 2);
+        assert!(s.key_saved("local"));
+        assert_eq!(s.models[2].group, "My models");
+        assert_eq!(s.models[2].provider, ProviderType::OpenAI);
+        assert!(matches!(app.pending_commands.pop_front(), Some(TuiCommand::AddModel(e)) if e.model == "qwen"));
+        assert!(matches!(
+            app.pending_commands.pop_front(),
+            Some(TuiCommand::SetModelApiKey(n, k)) if n == "local" && k == "secret"
+        ));
     }
 }
