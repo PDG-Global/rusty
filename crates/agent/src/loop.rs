@@ -1040,6 +1040,9 @@ impl Agent {
             let mut assistant_text = String::new();
             let mut tool_calls: Vec<ToolCallState> = Vec::new();
             let mut got_api_usage = false;
+            // Reply, thinking and tool-call text streamed by this call, for an
+            // estimate when the provider reports no usage.
+            let mut streamed_chars = 0usize;
 
             // In addition to the 120s per-event timeout, abort if no real content
             // arrives for MAX_NO_PROGRESS_DURATION. This catches APIs that keep the
@@ -1092,6 +1095,7 @@ impl Agent {
                         }
                         match event {
                             StreamEvent::TextDelta(text) => {
+                                streamed_chars += text.chars().count();
                                 assistant_text.push_str(&text);
                                 if let Some(cb) = on_text {
                                     if break_before_next_text {
@@ -1102,6 +1106,7 @@ impl Agent {
                                 break_before_next_text = false;
                             }
                             StreamEvent::ThinkingDelta(thinking) => {
+                                streamed_chars += thinking.chars().count();
                                 if let Some(cb) = on_thinking {
                                     cb(&thinking);
                                 }
@@ -1122,6 +1127,7 @@ impl Agent {
                                 if let Some(name) = name {
                                     tc.name = normalize_tool_name(&name);
                                 }
+                                streamed_chars += arguments_delta.chars().count();
                                 tc.arguments.push_str(&arguments_delta);
                             }
                             StreamEvent::Usage(usage) => {
@@ -1203,7 +1209,7 @@ impl Agent {
             // Also fall back to estimation if the reported usage seems implausibly low
             // (some APIs send usage: {"input_tokens": 0} which would show 0% context).
             let estimated_input = self.estimate_input_tokens();
-            let estimated_output = (assistant_text.len() / 4) as u32;
+            let estimated_output = estimate_output_tokens(streamed_chars);
             let effective_input = if !got_api_usage || self.current_context_tokens < estimated_input / 2 {
                 estimated_input
             } else {
@@ -1214,8 +1220,14 @@ impl Agent {
                 if effective_input > self.total_usage.input_tokens {
                     self.total_usage.input_tokens = effective_input;
                 }
-                if estimated_output > self.total_usage.output_tokens {
-                    self.total_usage.output_tokens = estimated_output;
+                if !got_api_usage {
+                    // Nothing reported for this call: add an estimate of what
+                    // it produced to the running total (it used to replace the
+                    // total, so a long session showed one call's worth).
+                    self.total_usage.output_tokens = self
+                        .total_usage
+                        .output_tokens
+                        .saturating_add(estimated_output);
                 }
                 if let Some(cb) = on_usage {
                     cb(self.total_usage.input_tokens, self.total_usage.output_tokens, self.current_context_tokens, self.total_usage.cached_tokens);
@@ -2346,6 +2358,11 @@ fn asks_user_question(text: &str) -> bool {
     ];
 
     patterns.iter().any(|p| tail_lower.contains(p))
+}
+
+/// Tokens for `chars` characters of streamed output, at about four a token.
+fn estimate_output_tokens(chars: usize) -> u32 {
+    u32::try_from(chars.div_ceil(4)).unwrap_or(u32::MAX)
 }
 
 /// Normalize a tool name from the model to match our registered tools.

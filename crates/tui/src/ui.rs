@@ -1432,9 +1432,9 @@ fn user_band(msg_lines: &mut [Line<'static>], width: usize) {
 fn draw_working_line(app: &AppState, area: Rect, buf: &mut Buffer) {
     let secs = app.turn_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
     let mut facts = format!(" · {}", crate::app::duration_label(secs));
-    let tokens = app.turn_tokens();
-    if tokens > 0 {
-        facts.push_str(&format!(" · {} tokens", crate::app::compact_count(tokens)));
+    let tokens = app.turn_tokens_label();
+    if !tokens.is_empty() {
+        facts.push_str(&format!(" · {tokens}"));
     }
     facts.push_str(" · esc to interrupt");
     let label = if app.cancel_requested { "Stopping" } else { "Working" };
@@ -4481,7 +4481,7 @@ mod conversation_tests {
             role: MessageRole::Assistant,
             content: "Fixed.".to_string(),
             tool_blocks: vec![],
-            footer: Some(crate::app::turn_footer(9, 3, 6500)),
+            footer: Some(crate::app::turn_footer(9, 3, "6.5k tokens")),
         });
         let s = screen(&mut app, 60, 12);
         assert!(!s.contains('┌') && !s.contains("rusty"), "{s}");
@@ -4518,8 +4518,18 @@ mod conversation_tests {
 
     #[test]
     fn footer_and_duration_labels() {
-        assert_eq!(crate::app::turn_footer(9, 0, 0), "Done in 9s");
-        assert_eq!(crate::app::turn_footer(65, 1, 950), "Done in 1m 05s · 1 tool · 950 tokens");
+        assert_eq!(crate::app::turn_footer(9, 0, ""), "Done in 9s");
+        assert_eq!(
+            crate::app::turn_footer(65, 1, "950 tokens"),
+            "Done in 1m 05s · 1 tool · 950 tokens"
+        );
+        use crate::app::tokens_label;
+        // The reported count when it covers what streamed.
+        assert_eq!(tokens_label(950, 2000), "950 tokens");
+        // Nothing reported yet, or too little: what streamed.
+        assert_eq!(tokens_label(0, 4000), "1.0k tokens");
+        assert_eq!(tokens_label(44, 4000), "1.0k tokens");
+        assert_eq!(tokens_label(0, 0), "");
         assert_eq!(crate::app::duration_label(3725), "1h 02m");
     }
 }
