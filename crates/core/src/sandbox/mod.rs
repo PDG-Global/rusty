@@ -86,6 +86,13 @@ pub struct SandboxPlan {
     pub confirmed_git_dirs: Vec<PathBuf>,
     pub proc_visibility: ProcVisibility,
     pub network: NetworkPolicy,
+    /// Deny `setsid`/`setpgid` in the syscall filter. Set when the
+    /// approval tier is yolo: the harness reaps the command's process
+    /// group after it returns, and a process that could leave the group
+    /// (a new session, a move to another group) would outlive the reap
+    /// and could write after the protected-set comparison. The caller
+    /// sets this on the built plan (`build_plan` leaves it off).
+    pub deny_session_escape: bool,
     /// The child environment: allowlisted names only, secrets dropped.
     pub child_env: Vec<(OsString, OsString)>,
 }
@@ -230,6 +237,7 @@ pub fn build_plan(
         confirmed_git_dirs: Vec::new(),
         proc_visibility: ProcVisibility::WholeTree,
         network,
+        deny_session_escape: false,
         child_env: filter_child_env(env),
     }
 }

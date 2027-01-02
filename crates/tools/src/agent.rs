@@ -167,7 +167,24 @@ impl Tool for AgentTool {
                         manager.complete(&task_id_for_spawn, output).await;
                     }
                     Err(e) => {
-                        manager.fail(&task_id_for_spawn, format!("Subagent failed: {e}")).await;
+                        // A background sub-agent is detached from the
+                        // parent run by design (the task model), so a
+                        // protected-set violation ends its own run and
+                        // fails its task here with the violation named.
+                        if let RustyError::ProtectedSetViolation(_) = e {
+                            manager
+                                .fail(
+                                    &task_id_for_spawn,
+                                    format!(
+                                        "Subagent ended on a protected-set violation: {e} \
+                                         (the protected set was restored and the sub-agent's \
+                                         run stopped)"
+                                    ),
+                                )
+                                .await;
+                        } else {
+                            manager.fail(&task_id_for_spawn, format!("Subagent failed: {e}")).await;
+                        }
                     }
                 }
             });
@@ -204,6 +221,13 @@ impl Tool for AgentTool {
                 Ok(ToolResult::success(output))
             }
             Err(e) => {
+                if let RustyError::ProtectedSetViolation(_) = e {
+                    // A sub-agent's protected-set guard fired: its set was
+                    // restored and its own run ended. The parent run ends
+                    // here too: nothing that follows may build on the
+                    // change the sub-agent made.
+                    return Err(e);
+                }
                 let output = format!(
                     "status: failed\n\n\
                      subagent error: {e}"
@@ -211,5 +235,47 @@ impl Tool for AgentTool {
                 Ok(ToolResult::error(output))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_subagent_violation_propagates_to_the_parent_run() {
+        // A sub-agent's protected-set violation must end the parent run
+        // (the loop sees the real error and stops), not be swallowed into
+        // an ordinary failed result the parent carries on from.
+        let spawn_fn: SubAgentFn = Arc::new(
+            |_task: String,
+             _kind: String,
+             _resume: String,
+             _wd: PathBuf,
+             _cancel: Option<CancelToken>|
+             -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<SubagentResult, RustyError>,
+                        > + Send,
+                >,
+            > { Box::pin(async { Err(RustyError::ProtectedSetViolation("probe".into())) }) },
+        );
+        let tool = AgentTool {
+            spawn_fn,
+            background_manager: None,
+        };
+        let ctx = ToolContext {
+            working_dir: PathBuf::from("."),
+            permission_mode: rusty_core::PermissionMode::Default,
+            approval_mode: rusty_core::permissions::ApprovalMode::Default,
+            cancel: None,
+            on_question: None,
+        };
+        let err = tool.execute(json!({"task": "probe"}), &ctx).await.unwrap_err();
+        assert!(
+            matches!(err, RustyError::ProtectedSetViolation(_)),
+            "the violation must reach the caller, got: {err}"
+        );
     }
 }

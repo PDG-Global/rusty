@@ -204,6 +204,15 @@ impl ToolResult {
 }
 
 #[async_trait]
+/// A tool the agent can call.
+///
+/// **If your tool executes commands:** the yolo protected-set guard lives
+/// in the bash tool (snapshot of the protected set before the command,
+/// process-group reap after, verify + restore + deny + end-run on any
+/// change — `rusty_core::protected_set`). Any new tool that runs
+/// commands must carry the same guard, and
+/// `bash_is_the_only_tool_that_runs_commands` in `bash.rs` must be
+/// updated with it.
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn description(&self) -> &str;

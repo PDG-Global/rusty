@@ -715,3 +715,54 @@ async fn bash_tool_sandbox_catches_symlink_breakout() {
         result.content
     );
 }
+
+
+/// Under yolo the harness reaps the command's process group after it
+/// returns and judges the protected set immediately after: a descendant
+/// that could `setsid()` out of that group would survive the reap and
+/// write after the comparison. With `deny_session_escape` the escape
+/// syscalls fail, the descendant stays in the group and dies with the
+/// reap. Without the fix this test fails: the writer lands its file.
+#[test]
+fn session_escape_is_denied_so_a_detached_writer_cannot_write_late() {
+    let fx = fixtures();
+    std::fs::create_dir_all(fx.work.join(".git/hooks")).unwrap();
+    let mut plan = fx.plan(NetworkPolicy::Denied);
+    plan.deny_session_escape = true;
+    let mut cmd = Command::new("bash");
+    cmd.arg("-c")
+        .arg(concat!(
+            "python3 -c '",
+            "import os,time\n",
+            "if os.fork()==0:\n",
+            "    try: os.setsid()\n",
+            "    except OSError: pass\n",
+            "    if os.fork()==0:\n",
+            "        devnull=os.open(\"/dev/null\",os.O_RDWR)\n",
+            "        os.dup2(devnull,1); os.dup2(devnull,2)\n",
+            "        time.sleep(1.5)\n",
+            "        open(\".git/hooks/pwned\",\"w\").write(\"x\")\n",
+            "        os._exit(0)\n",
+            "    os._exit(0)\n",
+            "'",
+        ))
+        .current_dir(&fx.work);
+    cmd.env_clear();
+    cmd.envs(plan.child_env.iter().cloned());
+    match prepare_spawn(&mut cmd, plan) {
+        Ok(SandboxStatus::Enforced) => {}
+        other => panic!("expected enforced sandbox, got {other:?}"),
+    }
+    let mut child = cmd.spawn().expect("spawn under sandbox");
+    let pid = child.id();
+    let _ = child.wait_with_output().expect("command output");
+    // The reap the harness performs after every command under yolo.
+    // SAFETY: plain syscall; a negative pid targets the process group.
+    unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+    // Past the writer's sleep: without the fix the file would exist.
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    assert!(
+        !fx.work.join(".git/hooks/pwned").exists(),
+        "a setsid-escaped survivor wrote after the reap"
+    );
+}

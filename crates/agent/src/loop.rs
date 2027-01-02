@@ -248,7 +248,19 @@ impl Agent {
 
     /// Set the permission mode. Entering Plan from another mode records that
     /// mode so approval (or `exit_plan_mode()`) can restore it.
+    ///
+    /// The `BypassPermissions` + `Yolo` combination is refused: the
+    /// startup gate forbids it (bypass removes the permission checks and
+    /// yolo the approval prompts, leaving nothing), and a later mode
+    /// change must not slip past that gate. The mode is left unchanged.
     pub fn set_permission_mode(&mut self, mode: PermissionMode) {
+        if mode == PermissionMode::BypassPermissions && self.approval_mode == ApprovalMode::Yolo {
+            warn!(
+                "refusing to enter BypassPermissions under yolo: together the two \
+                 modes leave nothing to guard the paths that get code execution later"
+            );
+            return;
+        }
         if mode == PermissionMode::Plan && self.permission_mode != PermissionMode::Plan {
             self.pre_plan_mode = self.permission_mode;
         } else if mode != PermissionMode::Plan {
@@ -263,10 +275,30 @@ impl Agent {
         self.permission_mode
     }
 
+    /// How the prompt tier answers.
+    pub fn approval_mode(&self) -> ApprovalMode {
+        self.approval_mode
+    }
+
     /// Set how the interactive approval tier answers. `Yolo` skips the
     /// prompt tier only — plan mode, protected-path refusals, rule denies
     /// and the OS sandbox run before it and are untouched.
+    ///
+    /// `Yolo` is refused while `BypassPermissions` is the current mode or
+    /// the mode planning will return to, for the same reason the startup
+    /// gate forbids the combination (see [`Self::set_permission_mode`]);
+    /// the mode is left unchanged.
     pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
+        if mode == ApprovalMode::Yolo
+            && (self.permission_mode == PermissionMode::BypassPermissions
+                || self.pre_plan_mode == PermissionMode::BypassPermissions)
+        {
+            warn!(
+                "refusing yolo with BypassPermissions current or pending: together the two \
+                 modes leave nothing to guard the paths that get code execution later"
+            );
+            return;
+        }
         self.approval_mode = mode;
     }
 
@@ -746,7 +778,9 @@ impl Agent {
                 );
             }
         };
-        self.permission_mode = new_mode;
+        // Through the setter: the bypass + yolo pair is refused there
+        // whatever route the modes took to get here.
+        self.set_permission_mode(new_mode);
         self.pre_plan_mode = PermissionMode::Default;
         self.create_tasks_from_plan(&plan);
         debug!("Plan approved; permission mode is now {:?}", new_mode);

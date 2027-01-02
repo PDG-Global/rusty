@@ -855,11 +855,17 @@ impl Tool for BashTool {
                 tmp.path().to_path_buf().into_os_string(),
             ));
             _temp_guard = Some(tmp);
-            let plan = rusty_core::sandbox::build_plan(
+            let mut plan = rusty_core::sandbox::build_plan(
                 &canon,
                 &host_env,
                 rusty_core::sandbox::NetworkPolicy::Denied,
             );
+            // Under yolo the harness reaps the command's process group
+            // after it returns and judges the protected set: the filter
+            // must keep the command's descendants in that group.
+            if ctx.approval_mode == rusty_core::permissions::ApprovalMode::Yolo {
+                plan.deny_session_escape = true;
+            }
             // Git identity is passed explicitly: the config files that hold
             // it are not readable inside the sandbox. Host-set values win,
             // and the name and email are taken as a pair per role: a host
@@ -1122,6 +1128,21 @@ mod tests {
         // kill(pid, 0) fails once the process is gone.
         let alive = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!alive, "background child {pid} survived the timeout");
+    }
+
+    #[test]
+    fn bash_is_the_only_tool_that_runs_commands() {
+        // The yolo protected-set guard lives in this tool. A new tool
+        // with PermissionLevel::Execute runs commands and must carry the
+        // same guard (snapshot, reap, verify/restore) — update this test
+        // and the guard together.
+        let tools = crate::all_tools();
+        let exec: Vec<&str> = tools
+            .iter()
+            .filter(|t| t.permission_level() == rusty_core::PermissionLevel::Execute)
+            .map(|t| t.name())
+            .collect();
+        assert_eq!(exec, vec!["bash"], "new command-running tool: carry the yolo guard");
     }
 
     #[tokio::test]
